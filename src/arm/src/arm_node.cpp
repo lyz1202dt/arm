@@ -2,6 +2,7 @@
 #include <ament_index_cpp/get_package_share_directory.hpp>
 #include <arm/arm_node.hpp>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -17,6 +18,7 @@
 #include <arm/inference.hpp>
 #include <opencv2/core.hpp>
 #include <opencv2/highgui.hpp>
+#include <opencv2/imgproc.hpp>
 #include <rclcpp/rclcpp.hpp>
 
 namespace
@@ -24,9 +26,9 @@ namespace
 namespace fs = std::filesystem;
 
 // ROS2 发布/订阅队列深度，取较大值以容忍下游短暂处理不及时。
-constexpr int kQueueSize = 50000;
+constexpr int kQueueSize = 50000;            
 // 默认相机索引，供未显式指定设备路径时回退使用。
-const char * kDefaultCameraIndex = "0";
+const char * kDefaultCameraIndex = "/dev/v4l/by-id/usb-HD_Camera_Manufacturer_USB_2.0_Camera-video-index0";
 // 包内默认模型相对路径。
 const char * kDefaultModelRelativePath = "best.onnx";
 // 单次读帧失败后的最大重试次数，超过则放弃本次识别命令。
@@ -39,8 +41,55 @@ constexpr char kStartPnpParameter[] = "start_pnp";
 constexpr char kCancelRecognitionParameter[] = "cancel_recognition";
 // 对外暴露当前识别稳定度（方差和）的浮点参数名。
 constexpr char kVisionVarianceParameter[] = "vision_variance";
+// 启动时是否进行自定义自动曝光校准。
+constexpr char kExposureCalibrationEnabledParameter[] = "exposure_calibration_enabled";
+// 手动曝光搜索下限，具体单位由摄像头 V4L2 驱动决定，常见 UVC 为 exposure_absolute。
+constexpr char kExposureMinParameter[] = "exposure_min";
+// 手动曝光搜索上限。
+constexpr char kExposureMaxParameter[] = "exposure_max";
+// 手动曝光搜索初始值。
+constexpr char kExposureInitialParameter[] = "exposure_initial";
+// 校准时固定的增益值，优先保持低增益以减少噪声。
+constexpr char kExposureGainParameter[] = "exposure_gain";
+// 合格曝光的亮度均值下限。
+constexpr char kExposureTargetBrightnessMinParameter[] = "exposure_target_brightness_min";
+// 合格曝光的亮度均值上限。
+constexpr char kExposureTargetBrightnessMaxParameter[] = "exposure_target_brightness_max";
+// 合格曝光允许的最高过曝像素比例。
+constexpr char kExposureMaxSaturatedRatioParameter[] = "exposure_max_saturated_ratio";
+// 曝光比例控制增益，越大收敛越快但越容易振荡。
+constexpr char kExposureControllerGainParameter[] = "exposure_controller_gain";
+// 曝光单次调整倍率下限。
+constexpr char kExposureRatioMinParameter[] = "exposure_ratio_min";
+// 曝光单次调整倍率上限。
+constexpr char kExposureRatioMaxParameter[] = "exposure_ratio_max";
+// 过曝时强制压低曝光的倍率。
+constexpr char kExposureSaturationReduceRatioParameter[] = "exposure_saturation_reduce_ratio";
+// 曝光时间低通滤波初始系数，越小曝光时间变化越平滑。
+constexpr char kExposureTimeFilterAlphaParameter[] = "exposure_time_filter_alpha";
+// 曝光时间低通滤波最小系数，避免后期完全不再收敛。
+constexpr char kExposureTimeFilterMinAlphaParameter[] = "exposure_time_filter_min_alpha";
+// 曝光时间低通滤波系数衰减率，越小后期越快变平滑。
+constexpr char kExposureTimeFilterDecayParameter[] = "exposure_time_filter_decay";
+// 曝光测光时中心区域的额外权重。
+constexpr char kExposureCenterWeightParameter[] = "exposure_center_weight";
+// 曝光测光时靠下区域的额外权重。
+constexpr char kExposureLowerWeightParameter[] = "exposure_lower_weight";
+// 靠下区域加权开始位置，0 为顶部、1 为底部。
+constexpr char kExposureLowerStartRatioParameter[] = "exposure_lower_start_ratio";
+// 启动曝光校准最大迭代次数。
+constexpr char kExposureCalibrationMaxIterationsParameter[] =
+  "exposure_calibration_max_iterations";
 // 两次读帧重试之间的间隔。
 constexpr std::chrono::milliseconds kCameraReadRetryDelay{100};
+// 曝光改变后丢弃若干帧，让摄像头输出稳定下来。
+constexpr int kExposureCalibrationWarmupFrames = 2;
+// 连续若干帧满足亮度与过曝约束后才接受当前曝光，避免偶然帧误判。
+constexpr int kExposureCalibrationStableFrames = 3;
+// 用中心区域测光，减少画面边缘强光或无关背景对曝光的支配。
+constexpr double kExposureMeteringRoiScale = 0.8;
+// 灰度值达到该阈值视为已经接近剪切。
+constexpr int kExposureSaturatedPixelThreshold = 250;
 // vision_variance 参数的最小更新间隔，避免过于频繁地写参数。
 constexpr std::chrono::milliseconds kVisionVarianceUpdateInterval{500};
 // PnP 稳定判定所用的滑动窗口帧数。
@@ -130,10 +179,65 @@ ArmNode::ArmNode()
     "pnp_model_path", kDefaultModelRelativePath);
   const bool name_cuda = declare_parameter<bool>("name_run_with_cuda", false);
   const bool pnp_cuda = declare_parameter<bool>("pnp_run_with_cuda", false);
+  exposure_calibration_enabled_ = declare_parameter<bool>(
+    kExposureCalibrationEnabledParameter, exposure_calibration_enabled_);
+  exposure_min_ = declare_parameter<double>(kExposureMinParameter, exposure_min_);
+  exposure_max_ = declare_parameter<double>(kExposureMaxParameter, exposure_max_);
+  exposure_initial_ = declare_parameter<double>(kExposureInitialParameter, exposure_initial_);
+  exposure_gain_ = declare_parameter<double>(kExposureGainParameter, exposure_gain_);
+  exposure_target_brightness_min_ = declare_parameter<double>(
+    kExposureTargetBrightnessMinParameter, exposure_target_brightness_min_);
+  exposure_target_brightness_max_ = declare_parameter<double>(
+    kExposureTargetBrightnessMaxParameter, exposure_target_brightness_max_);
+  exposure_max_saturated_ratio_ = declare_parameter<double>(
+    kExposureMaxSaturatedRatioParameter, exposure_max_saturated_ratio_);
+  exposure_controller_gain_ = declare_parameter<double>(
+    kExposureControllerGainParameter, exposure_controller_gain_);
+  exposure_ratio_min_ = declare_parameter<double>(kExposureRatioMinParameter, exposure_ratio_min_);
+  exposure_ratio_max_ = declare_parameter<double>(kExposureRatioMaxParameter, exposure_ratio_max_);
+  exposure_saturation_reduce_ratio_ = declare_parameter<double>(
+    kExposureSaturationReduceRatioParameter, exposure_saturation_reduce_ratio_);
+  exposure_time_filter_alpha_ = declare_parameter<double>(
+    kExposureTimeFilterAlphaParameter, exposure_time_filter_alpha_);
+  exposure_time_filter_min_alpha_ = declare_parameter<double>(
+    kExposureTimeFilterMinAlphaParameter, exposure_time_filter_min_alpha_);
+  exposure_time_filter_decay_ = declare_parameter<double>(
+    kExposureTimeFilterDecayParameter, exposure_time_filter_decay_);
+  exposure_center_weight_ = declare_parameter<double>(
+    kExposureCenterWeightParameter, exposure_center_weight_);
+  exposure_lower_weight_ = declare_parameter<double>(
+    kExposureLowerWeightParameter, exposure_lower_weight_);
+  exposure_lower_start_ratio_ = declare_parameter<double>(
+    kExposureLowerStartRatioParameter, exposure_lower_start_ratio_);
+  exposure_calibration_max_iterations_ = declare_parameter<int>(
+    kExposureCalibrationMaxIterationsParameter, exposure_calibration_max_iterations_);
   declare_parameter<bool>(kStartRecognitionParameter, false);
   declare_parameter<bool>(kStartPnpParameter, false);
   declare_parameter<bool>(kCancelRecognitionParameter, false);
   declare_parameter<double>(kVisionVarianceParameter, 0.0);
+
+  if (exposure_min_ > exposure_max_) {
+    std::swap(exposure_min_, exposure_max_);
+  }
+  exposure_initial_ = clampCameraExposure(exposure_initial_);
+  exposure_target_brightness_min_ = std::clamp(exposure_target_brightness_min_, 0.0, 255.0);
+  exposure_target_brightness_max_ = std::clamp(exposure_target_brightness_max_, 0.0, 255.0);
+  if (exposure_target_brightness_min_ > exposure_target_brightness_max_) {
+    std::swap(exposure_target_brightness_min_, exposure_target_brightness_max_);
+  }
+  exposure_max_saturated_ratio_ = std::clamp(exposure_max_saturated_ratio_, 0.0, 1.0);
+  exposure_controller_gain_ = std::max(0.0, exposure_controller_gain_);
+  exposure_ratio_min_ = std::max(1e-6, exposure_ratio_min_);
+  exposure_ratio_max_ = std::max(exposure_ratio_min_, exposure_ratio_max_);
+  exposure_saturation_reduce_ratio_ = std::clamp(exposure_saturation_reduce_ratio_, 1e-6, 1.0);
+  exposure_time_filter_alpha_ = std::clamp(exposure_time_filter_alpha_, 0.0, 1.0);
+  exposure_time_filter_min_alpha_ = std::clamp(
+    exposure_time_filter_min_alpha_, 0.0, exposure_time_filter_alpha_);
+  exposure_time_filter_decay_ = std::clamp(exposure_time_filter_decay_, 0.0, 1.0);
+  exposure_center_weight_ = std::max(0.0, exposure_center_weight_);
+  exposure_lower_weight_ = std::max(0.0, exposure_lower_weight_);
+  exposure_lower_start_ratio_ = std::clamp(exposure_lower_start_ratio_, 0.0, 1.0);
+  exposure_calibration_max_iterations_ = std::max(1, exposure_calibration_max_iterations_);
 
   const cv::String resolved_name_model_path = resolveModelPath(name_model_path);
   const cv::String resolved_pnp_model_path = resolveModelPath(pnp_model_path);
@@ -141,6 +245,9 @@ ArmNode::ArmNode()
   openCamera();
   if (!camera_.isOpened()) {
     throw std::runtime_error("无法打开 USB 摄像头，索引: " + cameraSourceLabel());
+  }
+  if (exposure_calibration_enabled_ && !calibrateCameraExposure()) {
+    RCLCPP_WARN(get_logger(), "启动曝光校准失败，后续识别将使用摄像头当前曝光设置");
   }
 
   auto name_inference = std::make_shared<Inference>(resolved_name_model_path, cv::Size(640, 640), "", name_cuda);
@@ -381,6 +488,7 @@ std::string ArmNode::cameraSourceLabel() const
 bool ArmNode::openCamera()
 {
   if (camera_.isOpened()) {
+    configureCameraAfterOpen();
     return true;
   }
 
@@ -392,8 +500,7 @@ bool ArmNode::openCamera()
   }
 
   if (camera_.isOpened()) {
-    // 缓冲区设为 1，确保每次读到的是最新帧而非积压的旧帧。
-    camera_.set(cv::CAP_PROP_BUFFERSIZE, 1);
+    configureCameraAfterOpen();
     return true;
   }
 
@@ -405,9 +512,213 @@ bool ArmNode::openCamera()
   }
 
   if (camera_.isOpened()) {
-    camera_.set(cv::CAP_PROP_BUFFERSIZE, 1);
+    configureCameraAfterOpen();
   }
   return camera_.isOpened();
+}
+
+void ArmNode::configureCameraAfterOpen()
+{
+  // 缓冲区设为 1，确保每次读到的是最新帧而非积压的旧帧。
+  camera_.set(cv::CAP_PROP_BUFFERSIZE, 1);
+
+  // V4L2 下 CAP_PROP_AUTO_EXPOSURE=1 通常表示手动曝光。
+  if (!camera_.set(cv::CAP_PROP_AUTO_EXPOSURE, 1.0)) {
+    RCLCPP_WARN_ONCE(get_logger(), "摄像头不支持通过 OpenCV 关闭自动曝光");
+  }
+
+  if (!camera_.set(cv::CAP_PROP_GAIN, exposure_gain_)) {
+    RCLCPP_WARN_ONCE(get_logger(), "摄像头不支持通过 OpenCV 设置增益");
+  }
+
+  if (has_calibrated_exposure_) {
+    setCameraExposure(calibrated_exposure_);
+  }
+}
+
+bool ArmNode::calibrateCameraExposure()
+{
+  if (!camera_.isOpened()) {
+    return false;
+  }
+
+  configureCameraAfterOpen();
+
+  double exposure = exposure_initial_;
+  const double current_exposure = camera_.get(cv::CAP_PROP_EXPOSURE);
+  if (std::isfinite(current_exposure) &&
+    current_exposure >= exposure_min_ && current_exposure <= exposure_max_)
+  {
+    exposure = current_exposure;
+  }
+  exposure = clampCameraExposure(exposure);
+
+  int iteration = 0;
+  int stable_frames = 0;
+  ExposureStats last_stats;
+  RCLCPP_INFO(
+    get_logger(),
+    "开始启动曝光校准: min=%.2f max=%.2f initial=%.2f target_brightness=[%.1f, %.1f] max_saturated=%.4f",
+    exposure_min_, exposure_max_, exposure, exposure_target_brightness_min_,
+    exposure_target_brightness_max_, exposure_max_saturated_ratio_);
+
+  while (rclcpp::ok()) {
+    ++iteration;
+    if (!setCameraExposure(exposure)) {
+      return false;
+    }
+
+    cv::Mat frame;
+    if (!readExposureCalibrationFrame(frame)) {
+      return false;
+    }
+
+    last_stats = computeExposureStats(frame);
+    const bool exposure_ok =
+      last_stats.saturated_ratio <= exposure_max_saturated_ratio_ &&
+      last_stats.mean_brightness >= exposure_target_brightness_min_ &&
+      last_stats.mean_brightness <= exposure_target_brightness_max_;
+
+    if (exposure_ok) {
+      RCLCPP_INFO(
+        get_logger(),
+        "曝光校准 %d: exposure=%.2f mean=%.1f saturated=%.4f target=ok",
+        iteration, exposure, last_stats.mean_brightness, last_stats.saturated_ratio);
+      ++stable_frames;
+      if (stable_frames >= kExposureCalibrationStableFrames) {
+        break;
+      }
+      continue;
+    }
+
+    stable_frames = 0;
+    const double target_brightness =
+      0.5 * (exposure_target_brightness_min_ + exposure_target_brightness_max_);
+    const double measured_brightness = std::max(last_stats.mean_brightness, 1.0);
+    const double exposure_error = std::log(target_brightness / measured_brightness);
+    double exposure_ratio = std::exp(exposure_controller_gain_ * exposure_error);
+    exposure_ratio = std::clamp(exposure_ratio, exposure_ratio_min_, exposure_ratio_max_);
+
+    double target_exposure = exposure * exposure_ratio;
+    const double hard_saturated_ratio = exposure_max_saturated_ratio_ * 1.5;
+    const bool has_hard_saturation = last_stats.saturated_ratio > hard_saturated_ratio;
+    const bool has_saturation_after_brightness_ok =
+      last_stats.saturated_ratio > exposure_max_saturated_ratio_ &&
+      last_stats.mean_brightness >= exposure_target_brightness_min_;
+    if (has_hard_saturation || has_saturation_after_brightness_ok) {
+      target_exposure = std::min(target_exposure, exposure * exposure_saturation_reduce_ratio_);
+    }
+
+    target_exposure = clampCameraExposure(target_exposure);
+    const double filter_alpha = std::max(
+      exposure_time_filter_min_alpha_,
+      exposure_time_filter_alpha_ *
+      std::pow(exposure_time_filter_decay_, static_cast<double>(iteration - 1)));
+    const double smoothed_exposure = clampCameraExposure(
+      exposure + filter_alpha * (target_exposure - exposure));
+
+    RCLCPP_INFO(
+      get_logger(),
+      "曝光校准 %d: exposure=%.2f ratio=%.3f target_exposure=%.2f smoothed_exposure=%.2f alpha=%.3f target_mean=%.1f mean=%.1f saturated=%.4f",
+      iteration, exposure, exposure_ratio, target_exposure, smoothed_exposure, filter_alpha,
+      target_brightness, last_stats.mean_brightness, last_stats.saturated_ratio);
+
+    exposure = smoothed_exposure;
+  }
+
+  if (stable_frames < kExposureCalibrationStableFrames) {
+    return false;
+  }
+
+  calibrated_exposure_ = exposure;
+  has_calibrated_exposure_ = true;
+  setCameraExposure(calibrated_exposure_);
+  RCLCPP_INFO(
+    get_logger(),
+    "启动曝光校准完成: exposure=%.2f mean=%.1f saturated=%.4f",
+    calibrated_exposure_, last_stats.mean_brightness, last_stats.saturated_ratio);
+  return true;
+}
+
+bool ArmNode::readExposureCalibrationFrame(cv::Mat & frame)
+{
+  for (int i = 0; i < kExposureCalibrationWarmupFrames; ++i) {
+    cv::Mat discard;
+    camera_.read(discard);
+  }
+  return camera_.read(frame) && !frame.empty();
+}
+
+ArmNode::ExposureStats ArmNode::computeExposureStats(const cv::Mat & frame) const
+{
+  ExposureStats stats;
+  if (frame.empty()) {
+    return stats;
+  }
+
+  cv::Mat gray;
+  if (frame.channels() == 1) {
+    gray = frame;
+  } else {
+    cv::cvtColor(frame, gray, cv::COLOR_BGR2GRAY);
+  }
+
+  const int roi_width = std::max(1, static_cast<int>(gray.cols * kExposureMeteringRoiScale));
+  const int roi_height = std::max(1, static_cast<int>(gray.rows * kExposureMeteringRoiScale));
+  const int roi_x = std::max(0, (gray.cols - roi_width) / 2);
+  const int roi_y = std::max(0, (gray.rows - roi_height) / 2);
+  const cv::Rect roi(roi_x, roi_y, roi_width, roi_height);
+  const cv::Mat metering = gray(roi);
+
+  double weighted_brightness_sum = 0.0;
+  double saturated_weight_sum = 0.0;
+  double weight_sum = 0.0;
+  const double center_x = (static_cast<double>(metering.cols) - 1.0) * 0.5;
+  const double center_y = (static_cast<double>(metering.rows) - 1.0) * 0.5;
+  const double inv_center_x = center_x > 0.0 ? 1.0 / center_x : 0.0;
+  const double inv_center_y = center_y > 0.0 ? 1.0 / center_y : 0.0;
+  const double lower_weight_span = std::max(1e-6, 1.0 - exposure_lower_start_ratio_);
+
+  for (int y = 0; y < metering.rows; ++y) {
+    const double normalized_y =
+      metering.rows > 1 ? static_cast<double>(y) / static_cast<double>(metering.rows - 1) : 0.5;
+    const double lower_factor = std::clamp(
+      (normalized_y - exposure_lower_start_ratio_) / lower_weight_span, 0.0, 1.0);
+
+    const auto * row = metering.ptr<unsigned char>(y);
+    for (int x = 0; x < metering.cols; ++x) {
+      const double normalized_dx = std::abs(static_cast<double>(x) - center_x) * inv_center_x;
+      const double normalized_dy = std::abs(static_cast<double>(y) - center_y) * inv_center_y;
+      const double center_factor = std::max(0.0, 1.0 - std::hypot(normalized_dx, normalized_dy));
+      const double weight =
+        1.0 + exposure_center_weight_ * center_factor + exposure_lower_weight_ * lower_factor;
+      const int brightness = row[x];
+
+      weighted_brightness_sum += static_cast<double>(brightness) * weight;
+      if (brightness >= kExposureSaturatedPixelThreshold) {
+        saturated_weight_sum += weight;
+      }
+      weight_sum += weight;
+    }
+  }
+
+  if (weight_sum <= 0.0) {
+    return stats;
+  }
+
+  stats.mean_brightness = weighted_brightness_sum / weight_sum;
+  stats.saturated_ratio = saturated_weight_sum / weight_sum;
+  return stats;
+}
+
+bool ArmNode::setCameraExposure(double exposure)
+{
+  return camera_.set(cv::CAP_PROP_EXPOSURE, clampCameraExposure(exposure));
+}
+
+double ArmNode::clampCameraExposure(double exposure) const
+{
+  return std::clamp(exposure, exposure_min_, exposure_max_);
 }
 
 void ArmNode::releaseCamera()

@@ -71,6 +71,12 @@ private:
     double variance_sum{};
   };
 
+  struct ExposureStats
+  {
+    double mean_brightness{};
+    double saturated_ratio{};
+  };
+
   void onCommand(const std_msgs::msg::Int32::SharedPtr msg);
   rcl_interfaces::msg::SetParametersResult onParametersChanged(
     const std::vector<rclcpp::Parameter> & parameters);
@@ -81,6 +87,12 @@ private:
 
   std::string cameraSourceLabel() const;
   bool openCamera();
+  void configureCameraAfterOpen();
+  bool calibrateCameraExposure();
+  bool readExposureCalibrationFrame(cv::Mat & frame);
+  ExposureStats computeExposureStats(const cv::Mat & frame) const;
+  bool setCameraExposure(double exposure);
+  double clampCameraExposure(double exposure) const;
   void releaseCamera();
   void destroyRecognitionUi();
   void cleanupRecognitionResources();
@@ -105,6 +117,27 @@ private:
   std::string camera_index_{0};
   std::string camera_device_;
   cv::VideoCapture camera_;
+  bool exposure_calibration_enabled_{true};
+  bool has_calibrated_exposure_{false};
+  double calibrated_exposure_{0.0};
+  double exposure_min_{5.0};
+  double exposure_max_{300.0};
+  double exposure_initial_{80.0};
+  double exposure_gain_{0.0};
+  double exposure_target_brightness_min_{70.0};
+  double exposure_target_brightness_max_{145.0};
+  double exposure_max_saturated_ratio_{0.04};
+  double exposure_controller_gain_{0.8};
+  double exposure_ratio_min_{0.4};
+  double exposure_ratio_max_{3.0};
+  double exposure_saturation_reduce_ratio_{0.7};
+  double exposure_time_filter_alpha_{0.7};
+  double exposure_time_filter_min_alpha_{0.15};
+  double exposure_time_filter_decay_{0.95};
+  double exposure_center_weight_{1.5};
+  double exposure_lower_weight_{1.2};
+  double exposure_lower_start_ratio_{0.45};
+  int exposure_calibration_max_iterations_{25};
   std::unique_ptr<BoxGridDetector> box_grid_detector_;
   std::unique_ptr<PnpDetector> pnp_detector_;
   std::unique_ptr<ColorPnpDetector> color_pnp_detector_;

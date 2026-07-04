@@ -8,6 +8,7 @@
 #include <iostream>
 #include <mutex>
 #include <opencv2/highgui.hpp>
+#include <opencv2/imgproc.hpp>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
@@ -20,9 +21,49 @@ constexpr std::size_t kGridSize = 8;
 constexpr std::size_t kVoteBufferSize = 7;
 constexpr std::chrono::milliseconds kFrameReadRetryDelay{50};
 constexpr char kPreviewWindowName[] = "...";
+constexpr bool kEnableGammaCorrection = true;
+constexpr double kGamma = 0.7;
+constexpr double kRoiExposureRangeRatio = 0.20;
+constexpr double kRoiExposureTargetBrightness = 105.0;
+constexpr double kRoiExposureControllerGain = 0.7;
+constexpr double kRoiExposureFilterAlpha = 0.65;
+constexpr double kRoiExposureRatioMin = 0.75;
+constexpr double kRoiExposureRatioMax = 1.35;
+constexpr double kRoiExposureMinChange = 0.5;
 
 using GridResult = std::array<int32_t, kGridSize>;
 using GridBuffer = std::array<std::optional<GridResult>, kVoteBufferSize>;
+
+// 伽马校正查找表只依赖编译期常量，首次调用时构建一次后复用。
+const cv::Mat & gammaLut()
+{
+  static const cv::Mat lut = [] {
+    cv::Mat table(1, 256, CV_8UC1);
+    unsigned char * table_data = table.ptr<unsigned char>();
+    for (int i = 0; i < 256; ++i) {
+      const double normalized = static_cast<double>(i) / 255.0;
+      table_data[i] = cv::saturate_cast<unsigned char>(std::pow(normalized, kGamma) * 255.0);
+    }
+    return table;
+  }();
+  return lut;
+}
+
+cv::Mat applyGammaCorrection(const cv::Mat & frame)
+{
+  if (!kEnableGammaCorrection) {
+    return frame;
+  }
+
+  cv::Mat corrected;
+  cv::LUT(frame, gammaLut(), corrected);
+  return corrected;
+}
+
+cv::Mat preprocessBoxGridFrame(const cv::Mat & frame)
+{
+  return applyGammaCorrection(frame);
+}
 
 // 计算检测框中心点的 X 坐标，用于左右排序。
 float centerX(const Detection & detection)
@@ -128,6 +169,7 @@ std::optional<std::array<int32_t, 8>> BoxGridDetector::detectStableGrid(
 {
   GridBuffer recent_grids{};
   std::size_t next_slot = 0;
+  bool first_detection_used_for_exposure = false;
 
   // 持续采样最新图像，最近 7 帧都得到 8 个编号后，对每个位置做多数投票。
   while (keep_running.load()) {
@@ -141,16 +183,25 @@ std::optional<std::array<int32_t, 8>> BoxGridDetector::detectStableGrid(
       break;
     }
 
-    showPreviewFrame(frame);
+    const cv::Mat processed_frame = preprocessBoxGridFrame(frame);
+    showPreviewFrame(processed_frame);
 
     if (!keep_running.load()) {
       break;
     }
 
-    const auto current_ids = collectOrderedIds(frame);
+    const auto detections = inference_->run(processed_frame);
     if (!keep_running.load()) {
       break;
     }
+
+    if (!first_detection_used_for_exposure) {
+      first_detection_used_for_exposure = true;
+      adjustExposureFromGridRois(camera, frame, detections);
+      continue;
+    }
+
+    const auto current_ids = collectOrderedIdsFromDetections(detections);
 
     const std::size_t current_slot = next_slot;
     recent_grids[current_slot].reset();
@@ -178,13 +229,105 @@ std::optional<std::array<int32_t, 8>> BoxGridDetector::detectStableGrid(
   return std::nullopt;
 }
 
+void BoxGridDetector::adjustExposureFromGridRois(
+  cv::VideoCapture & camera, const cv::Mat & frame,
+  const std::vector<Detection> & detections) const
+{
+  if (!camera.isOpened() || frame.empty() || detections.empty()) {
+    return;
+  }
+
+  double exposure = camera.get(cv::CAP_PROP_EXPOSURE);
+  if (!std::isfinite(exposure) || exposure <= 0.0) {
+    return;
+  }
+
+  const double min_exposure = std::max(1.0, exposure * (1.0 - kRoiExposureRangeRatio));
+  const double max_exposure = std::max(min_exposure, exposure * (1.0 + kRoiExposureRangeRatio));
+
+  double roi_mean = 0.0;
+  if (!computeGridRoiBrightness(frame, detections, roi_mean)) {
+    return;
+  }
+
+  const double exposure_error =
+    std::log(kRoiExposureTargetBrightness / std::max(roi_mean, 1.0));
+  double exposure_ratio = std::exp(kRoiExposureControllerGain * exposure_error);
+  exposure_ratio = std::clamp(exposure_ratio, kRoiExposureRatioMin, kRoiExposureRatioMax);
+
+  const double target_exposure =
+    std::clamp(exposure * exposure_ratio, min_exposure, max_exposure);
+  const double next_exposure =
+    std::clamp(
+    exposure + kRoiExposureFilterAlpha * (target_exposure - exposure),
+    min_exposure, max_exposure);
+
+  if (std::abs(next_exposure - exposure) >= kRoiExposureMinChange) {
+    camera.set(cv::CAP_PROP_EXPOSURE, next_exposure);
+  }
+
+  std::cout
+    << "首帧 YOLO 仅用于箱子矩阵 ROI 曝光微调: exposure=" << exposure
+    << " target=" << target_exposure
+    << " next=" << next_exposure
+    << " roi_mean=" << roi_mean
+    << " detections=" << detections.size()
+    << std::endl;
+}
+
+bool BoxGridDetector::computeGridRoiBrightness(
+  const cv::Mat & frame, const std::vector<Detection> & detections,
+  double & mean_brightness) const
+{
+  if (frame.empty() || detections.empty()) {
+    return false;
+  }
+
+  cv::Mat gray;
+  if (frame.channels() == 1) {
+    gray = frame;
+  } else {
+    cv::cvtColor(frame, gray, cv::COLOR_BGR2GRAY);
+  }
+
+  double weighted_sum = 0.0;
+  double weight_sum = 0.0;
+  const cv::Rect image_bounds(0, 0, gray.cols, gray.rows);
+
+  for (const Detection & detection : detections) {
+    cv::Rect roi = detection.box & image_bounds;
+    if (roi.empty()) {
+      continue;
+    }
+
+    const cv::Mat roi_gray = gray(roi);
+    const double confidence_weight = std::max(0.1, static_cast<double>(detection.confidence));
+    const double area_weight = static_cast<double>(roi.area()) * confidence_weight;
+    weighted_sum += cv::mean(roi_gray)[0] * area_weight;
+    weight_sum += area_weight;
+  }
+
+  if (weight_sum <= 0.0) {
+    return false;
+  }
+
+  mean_brightness = weighted_sum / weight_sum;
+  return true;
+}
+
 std::vector<int32_t> BoxGridDetector::collectOrderedIds(const cv::Mat & frame) const
 {
   if (frame.empty()) {
     return {};
   }
 
-  const auto rows = groupDetectionsByRows(inference_->run(frame));
+  return collectOrderedIdsFromDetections(inference_->run(frame));
+}
+
+std::vector<int32_t> BoxGridDetector::collectOrderedIdsFromDetections(
+  const std::vector<Detection> & detections) const
+{
+  const auto rows = groupDetectionsByRows(detections);
   std::vector<int32_t> ids;
   ids.reserve(8);
 
@@ -200,7 +343,8 @@ std::vector<int32_t> BoxGridDetector::collectOrderedIds(const cv::Mat & frame) c
 
 std::optional<std::array<int32_t, 8>> BoxGridDetector::detectGridOnce(const cv::Mat & frame) const
 {
-  const auto ids = collectOrderedIds(frame);
+  const cv::Mat processed_frame = preprocessBoxGridFrame(frame);
+  const auto ids = collectOrderedIds(processed_frame);
   if (ids.size() != 8) {
     return std::nullopt;
   }
