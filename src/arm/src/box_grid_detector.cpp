@@ -165,11 +165,12 @@ void BoxGridDetector::destroyPreviewWindows()
 }
 
 std::optional<std::array<int32_t, 8>> BoxGridDetector::detectStableGrid(
-  cv::VideoCapture & camera, const std::atomic_bool & keep_running)
+  cv::VideoCapture & camera, const std::atomic_bool & keep_running,
+  const bool adjust_exposure_from_grid_rois)
 {
   GridBuffer recent_grids{};
   std::size_t next_slot = 0;
-  bool first_detection_used_for_exposure = false;
+  bool first_detection_used_for_exposure = !adjust_exposure_from_grid_rois;
 
   // 持续采样最新图像，最近 7 帧都得到 8 个编号后，对每个位置做多数投票。
   while (keep_running.load()) {

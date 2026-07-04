@@ -41,7 +41,7 @@ constexpr char kStartPnpParameter[] = "start_pnp";
 constexpr char kCancelRecognitionParameter[] = "cancel_recognition";
 // 对外暴露当前识别稳定度（方差和）的浮点参数名。
 constexpr char kVisionVarianceParameter[] = "vision_variance";
-// 启动时是否进行自定义自动曝光校准。
+// 箱子矩阵识别前是否进行自定义自动曝光校准。
 constexpr char kExposureCalibrationEnabledParameter[] = "exposure_calibration_enabled";
 // 手动曝光搜索下限，具体单位由摄像头 V4L2 驱动决定，常见 UVC 为 exposure_absolute。
 constexpr char kExposureMinParameter[] = "exposure_min";
@@ -245,9 +245,6 @@ ArmNode::ArmNode()
   openCamera();
   if (!camera_.isOpened()) {
     throw std::runtime_error("无法打开 USB 摄像头，索引: " + cameraSourceLabel());
-  }
-  if (exposure_calibration_enabled_ && !calibrateCameraExposure()) {
-    RCLCPP_WARN(get_logger(), "启动曝光校准失败，后续识别将使用摄像头当前曝光设置");
   }
 
   auto name_inference = std::make_shared<Inference>(resolved_name_model_path, cv::Size(640, 640), "", name_cuda);
@@ -558,7 +555,7 @@ bool ArmNode::calibrateCameraExposure()
   ExposureStats last_stats;
   RCLCPP_INFO(
     get_logger(),
-    "开始启动曝光校准: min=%.2f max=%.2f initial=%.2f target_brightness=[%.1f, %.1f] max_saturated=%.4f",
+    "开始箱子矩阵识别前曝光校准: min=%.2f max=%.2f initial=%.2f target_brightness=[%.1f, %.1f] max_saturated=%.4f",
     exposure_min_, exposure_max_, exposure, exposure_target_brightness_min_,
     exposure_target_brightness_max_, exposure_max_saturated_ratio_);
 
@@ -635,7 +632,7 @@ bool ArmNode::calibrateCameraExposure()
   setCameraExposure(calibrated_exposure_);
   RCLCPP_INFO(
     get_logger(),
-    "启动曝光校准完成: exposure=%.2f mean=%.1f saturated=%.4f",
+    "箱子矩阵识别前曝光校准完成: exposure=%.2f mean=%.1f saturated=%.4f",
     calibrated_exposure_, last_stats.mean_brightness, last_stats.saturated_ratio);
   return true;
 }
@@ -770,6 +767,12 @@ bool ArmNode::readCameraFrame(cv::Mat & frame, const char * task_name)
 
 void ArmNode::runBoxGrid()
 {
+  if (exposure_calibration_enabled_ && !has_calibrated_exposure_) {
+    if (!openCamera() || !calibrateCameraExposure()) {
+      RCLCPP_WARN(get_logger(), "箱子矩阵识别前曝光校准失败，后续识别将使用摄像头当前曝光设置");
+    }
+  }
+
   RCLCPP_INFO(get_logger(), "开始识别箱子矩阵");
   // 先确认能取到画面，避免在设备异常时空跑稳定判定。
   cv::Mat frame;
@@ -779,7 +782,8 @@ void ArmNode::runBoxGrid()
   }
 
   // 由检测器内部多帧投票得到稳定的 8 位编号序列。
-  const auto grid = box_grid_detector_->detectStableGrid(camera_, recognition_keep_running_);
+  const auto grid =
+    box_grid_detector_->detectStableGrid(camera_, recognition_keep_running_, false);
   if (!grid) {
     RCLCPP_INFO(get_logger(), "识别任务已停止");
     cleanupRecognitionResources();
