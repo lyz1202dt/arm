@@ -36,6 +36,10 @@ public:
 private:
   // 初始化相机内参、畸变参数和目标物的三维角点。
   void initPnpParameters();
+  // 按当前帧尺寸缓存 alpha=1 的去畸变映射，尽量保留广角视场。
+  void ensureUndistortMaps(const cv::Size & image_size);
+  // 生成用于 YOLO、轮廓提取和显示的去畸变图像。
+  cv::Mat makeUndistortedFrame(const cv::Mat & frame);
   // 在边缘图中筛选最符合要求的矩形轮廓。
   std::vector<cv::Point2f> checkRect(
     cv::Mat & edge,
@@ -50,6 +54,12 @@ private:
   cv::Mat camera_matrix_;
   // 畸变参数。
   cv::Mat dist_coeffs_;
+  // alpha=1 生成的新相机内参，solvePnP 需与去畸变后的图像点保持一致。
+  cv::Mat undistorted_camera_matrix_;
+  // 当前帧尺寸对应的去畸变 remap 表。
+  cv::Mat undistort_map_x_;
+  cv::Mat undistort_map_y_;
+  cv::Size undistort_map_size_;
   // 目标物四个角点在物体坐标系下的三维坐标。
   std::vector<cv::Point3f> object_points_;
   // 用于局部对比度增强的 CLAHE 算子。

@@ -5,6 +5,7 @@
 #include <cmath>
 #include <opencv2/highgui.hpp>
 #include <stdexcept>
+#include <string>
 
 namespace arm
 {
@@ -13,6 +14,8 @@ namespace
 constexpr bool kEnableGammaCorrection = true;
 constexpr double kGamma = 0.7;
 constexpr int kMaskExpandPixels = 3;
+constexpr double kUndistortAlpha = 1.0;
+constexpr char kPnpPreviewWindowName[] = "pnp_box";
 
 const Detection * findLargestDetection(const std::vector<Detection> & detections)
 {
@@ -51,6 +54,30 @@ cv::Mat applyGammaCorrection(const cv::Mat & frame)
   cv::LUT(frame, gammaLut(), corrected);
   return corrected;
 }
+
+void showPreviewFrame(const cv::Mat & frame)
+{
+  // PnP 任务从开始等箱子索引到最终解算都复用同一个预览窗口。
+  cv::imshow(kPnpPreviewWindowName, frame);
+  cv::waitKey(1);
+}
+
+void drawDetections(cv::Mat & preview, const std::vector<Detection> & detections)
+{
+  // 预览图上保留 YOLO 检测结果，便于区分“没检测到箱子”和“检测到了但 PnP 失败”。
+  for (const Detection & detection : detections) {
+    const cv::Rect image_bounds(0, 0, preview.cols, preview.rows);
+    const cv::Rect box = detection.box & image_bounds;
+    if (box.empty()) {
+      continue;
+    }
+
+    cv::rectangle(preview, box, detection.color, 2);
+    cv::putText(
+      preview, std::to_string(detection.class_id), box.tl() + cv::Point(0, -4),
+      cv::FONT_HERSHEY_SIMPLEX, 0.6, detection.color, 2);
+  }
+}
 }  // namespace
 
 PnpDetector::PnpDetector(std::shared_ptr<Inference> inference)
@@ -71,8 +98,8 @@ std::optional<PnpResult> PnpDetector::detectOnce(const cv::Mat & frame)
   }
 
   const cv::Mat gamma_frame = applyGammaCorrection(frame);
-  cv::Mat undistorted_frame;
-  cv::undistort(gamma_frame, undistorted_frame, camera_matrix_, dist_coeffs_);
+  // 先整帧去畸变到新的针孔模型，再在该图像坐标系中完成检测、轮廓提取与 PnP。
+  cv::Mat undistorted_frame = makeUndistortedFrame(gamma_frame);
   cv::Mat preview = undistorted_frame.clone();
 
   cv::Mat gray;
@@ -85,17 +112,16 @@ std::optional<PnpResult> PnpDetector::detectOnce(const cv::Mat & frame)
   cv::Canny(gray, edges, 50, 150);
 
   const auto detections = inference_->run(undistorted_frame);
+  drawDetections(preview, detections);
   if (detections.empty()) {
-    cv::imshow("...", preview);
-    cv::waitKey(1);
+    showPreviewFrame(preview);
     return std::nullopt;
   }
 
   cv::Mat mask = cv::Mat::zeros(cv::Size(undistorted_frame.cols, undistorted_frame.rows), CV_8UC1);
   const Detection * largest_detection = findLargestDetection(detections);
   if (!largest_detection) {
-    cv::imshow("...", preview);
-    cv::waitKey(1);
+    showPreviewFrame(preview);
     return std::nullopt;
   }
 
@@ -114,26 +140,21 @@ std::optional<PnpResult> PnpDetector::detectOnce(const cv::Mat & frame)
   // 只在目标检测框覆盖的区域内寻找矩形，减少背景干扰。
   checkRect(edges, mask, best_rect_points);
   if (best_rect_points.size() != 4) {
-    cv::imshow("...", preview);
-    cv::waitKey(1);
+    showPreviewFrame(preview);
     return std::nullopt;
   }
 
   best_rect_points = sortRectanglePoints(best_rect_points);
 
-  std::vector<cv::Point2f> normalized_rect_points;
-  cv::undistortPoints(
-    best_rect_points, normalized_rect_points, camera_matrix_, cv::noArray());
-
   cv::Mat rvec;
   cv::Mat tvec;
+  // 图像点来自去畸变后的图像，因此这里直接使用对应的新内参，不再二次去畸变点。
   const bool success = cv::solvePnP(
-    object_points_, normalized_rect_points, cv::Mat::eye(3, 3, CV_64F), cv::noArray(), rvec, tvec,
-    false, cv::SOLVEPNP_IPPE);
+    object_points_, best_rect_points, undistorted_camera_matrix_, cv::noArray(), rvec, tvec, false,
+    cv::SOLVEPNP_IPPE);
 
   if (!success || tvec.empty()) {
-    cv::imshow("...", preview);
-    cv::waitKey(1);
+    showPreviewFrame(preview);
     return std::nullopt;
   }
 
@@ -143,8 +164,7 @@ std::optional<PnpResult> PnpDetector::detectOnce(const cv::Mat & frame)
     cv::line(preview, start, end, cv::Scalar(0, 255, 0), 2);
     cv::circle(preview, start, 4, cv::Scalar(0, 0, 255), -1);
   }
-  cv::imshow("...", preview);
-  cv::waitKey(1);
+  showPreviewFrame(preview);
 
   return PnpResult{tvec.at<double>(0, 0), tvec.at<double>(1, 0), tvec.at<double>(2, 0)};
 }
@@ -156,9 +176,12 @@ std::optional<int> PnpDetector::detectBoxIndex(const cv::Mat & frame)
   }
 
   const cv::Mat gamma_frame = applyGammaCorrection(frame);
-  cv::Mat undistorted_frame;
-  cv::undistort(gamma_frame, undistorted_frame, camera_matrix_, dist_coeffs_);
+  // 箱子索引阶段也走同一套去畸变与预览逻辑，保证 start_pnp 触发后立刻有画面。
+  cv::Mat undistorted_frame = makeUndistortedFrame(gamma_frame);
+  cv::Mat preview = undistorted_frame.clone();
   const auto detections = inference_->run(undistorted_frame);
+  drawDetections(preview, detections);
+  showPreviewFrame(preview);
   const Detection * largest_detection = findLargestDetection(detections);
   if (!largest_detection) {
     return std::nullopt;
@@ -186,6 +209,34 @@ void PnpDetector::initPnpParameters()
   object_points_.push_back(cv::Point3f(width / 2.0F, -height / 2.0F, 0.0F));
   object_points_.push_back(cv::Point3f(width / 2.0F, height / 2.0F, 0.0F));
   object_points_.push_back(cv::Point3f(-width / 2.0F, height / 2.0F, 0.0F));
+}
+
+void PnpDetector::ensureUndistortMaps(const cv::Size & image_size)
+{
+  if (
+    image_size == undistort_map_size_ &&
+    !undistort_map_x_.empty() &&
+    !undistort_map_y_.empty()) {
+    return;
+  }
+
+  // alpha=1 尽量保留广角视场；代价是黑边更多，但不会过早裁掉边缘信息。
+  undistorted_camera_matrix_ = cv::getOptimalNewCameraMatrix(
+    camera_matrix_, dist_coeffs_, image_size, kUndistortAlpha, image_size);
+  cv::initUndistortRectifyMap(
+    camera_matrix_, dist_coeffs_, cv::Mat(), undistorted_camera_matrix_, image_size, CV_16SC2,
+    undistort_map_x_, undistort_map_y_);
+  undistort_map_size_ = image_size;
+}
+
+cv::Mat PnpDetector::makeUndistortedFrame(const cv::Mat & frame)
+{
+  // remap 使用缓存映射表，避免每帧重复计算去畸变映射。
+  ensureUndistortMaps(frame.size());
+
+  cv::Mat undistorted_frame;
+  cv::remap(frame, undistorted_frame, undistort_map_x_, undistort_map_y_, cv::INTER_LINEAR);
+  return undistorted_frame;
 }
 
 std::vector<cv::Point2f> PnpDetector::checkRect(
