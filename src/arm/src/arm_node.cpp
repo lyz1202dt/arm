@@ -73,9 +73,9 @@ constexpr char kExposureTimeFilterMinAlphaParameter[] = "exposure_time_filter_mi
 constexpr char kExposureTimeFilterDecayParameter[] = "exposure_time_filter_decay";
 // 曝光测光时中心区域的额外权重。
 constexpr char kExposureCenterWeightParameter[] = "exposure_center_weight";
-// 曝光测光时靠下区域的额外权重。
+// 曝光测光时中心朝上区域的额外权重。
 constexpr char kExposureLowerWeightParameter[] = "exposure_lower_weight";
-// 靠下区域加权开始位置，0 为顶部、1 为底部。
+// 中心朝上区域加权开始位置，0 为顶部、1 为底部；保留参数名以兼容已有配置。
 constexpr char kExposureLowerStartRatioParameter[] = "exposure_lower_start_ratio";
 // 启动曝光校准最大迭代次数。
 constexpr char kExposureCalibrationMaxIterationsParameter[] =
@@ -674,13 +674,13 @@ ArmNode::ExposureStats ArmNode::computeExposureStats(const cv::Mat & frame) cons
   const double center_y = (static_cast<double>(metering.rows) - 1.0) * 0.5;
   const double inv_center_x = center_x > 0.0 ? 1.0 / center_x : 0.0;
   const double inv_center_y = center_y > 0.0 ? 1.0 / center_y : 0.0;
-  const double lower_weight_span = std::max(1e-6, 1.0 - exposure_lower_start_ratio_);
+  const double upper_weight_span = std::max(1e-6, exposure_lower_start_ratio_);
 
   for (int y = 0; y < metering.rows; ++y) {
     const double normalized_y =
       metering.rows > 1 ? static_cast<double>(y) / static_cast<double>(metering.rows - 1) : 0.5;
-    const double lower_factor = std::clamp(
-      (normalized_y - exposure_lower_start_ratio_) / lower_weight_span, 0.0, 1.0);
+    const double upper_factor = std::clamp(
+      (exposure_lower_start_ratio_ - normalized_y) / upper_weight_span, 0.0, 1.0);
 
     const auto * row = metering.ptr<unsigned char>(y);
     for (int x = 0; x < metering.cols; ++x) {
@@ -688,7 +688,7 @@ ArmNode::ExposureStats ArmNode::computeExposureStats(const cv::Mat & frame) cons
       const double normalized_dy = std::abs(static_cast<double>(y) - center_y) * inv_center_y;
       const double center_factor = std::max(0.0, 1.0 - std::hypot(normalized_dx, normalized_dy));
       const double weight =
-        1.0 + exposure_center_weight_ * center_factor + exposure_lower_weight_ * lower_factor;
+        1.0 + exposure_center_weight_ * center_factor + exposure_lower_weight_ * upper_factor;
       const int brightness = row[x];
 
       weighted_brightness_sum += static_cast<double>(brightness) * weight;
