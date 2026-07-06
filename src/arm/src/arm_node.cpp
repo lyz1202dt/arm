@@ -3,6 +3,7 @@
 #include <arm/arm_node.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -37,6 +38,8 @@ constexpr int kCameraReadMaxRetries = 10;
 constexpr char kStartRecognitionParameter[] = "start_recognition";
 // 触发/停止箱子位置 PnP 的布尔参数名。
 constexpr char kStartPnpParameter[] = "start_pnp";
+// 触发抓取结果判断的布尔参数名。
+constexpr char kJudgeParameter[] = "judge";
 // 取消当前识别任务的布尔参数名。
 constexpr char kCancelRecognitionParameter[] = "cancel_recognition";
 // 对外暴露当前识别稳定度（方差和）的浮点参数名。
@@ -100,6 +103,9 @@ constexpr double kVarianceNormalizationEpsilon = 1e-6;
 constexpr double kPnpStableVarianceThreshold = 0.01;
 // 色块正方形 PnP 连续若干帧归一化方差和低于该阈值即视为稳定，自动发布并结束。
 constexpr double kColorPnpStableVarianceThreshold = 0.01;
+// 抓取判断完成后向 plane_dst 发布的距离：抓取成功靠近，抓取失败退远。
+constexpr float kJudgeSuccessPlaneDistance = 0.05F;
+constexpr float kJudgeFailurePlaneDistance = 2.0F;
 
 cv::String resolveModelPath(const std::string & configured_path)
 {
@@ -213,6 +219,7 @@ ArmNode::ArmNode()
     kExposureCalibrationMaxIterationsParameter, exposure_calibration_max_iterations_);
   declare_parameter<bool>(kStartRecognitionParameter, false);
   declare_parameter<bool>(kStartPnpParameter, false);
+  declare_parameter<bool>(kJudgeParameter, false);
   declare_parameter<bool>(kCancelRecognitionParameter, false);
   declare_parameter<double>(kVisionVarianceParameter, 0.0);
 
@@ -258,11 +265,13 @@ ArmNode::ArmNode()
   box_grid_detector_ = std::make_unique<BoxGridDetector>(name_inference);
   pnp_detector_ = std::make_unique<PnpDetector>(pnp_inference);
   color_pnp_detector_ = std::make_unique<ColorPnpDetector>();
+  grab_judge_detector_ = std::make_unique<GrabJudgeDetector>();
 
   box_grid_pub_ = create_publisher<std_msgs::msg::Int32MultiArray>("box_id_grid", kQueueSize);
   pnp_box_id_pub_ = create_publisher<std_msgs::msg::Int32>("pnp_box_index", kQueueSize);
   pnp_pub_ = create_publisher<geometry_msgs::msg::Point>("pnp_move", kQueueSize);
   color_pnp_pub_ = create_publisher<geometry_msgs::msg::Point>("color_pnp_move", kQueueSize);
+  plane_dst_pub_ = create_publisher<std_msgs::msg::Float32>("plane_dst", kQueueSize);
   command_sub_ = create_subscription<std_msgs::msg::Int32>(
     "arm_command", kQueueSize, [this](const std_msgs::msg::Int32::SharedPtr msg) {
       onCommand(msg);
@@ -275,7 +284,7 @@ ArmNode::ArmNode()
 
   RCLCPP_INFO(
     get_logger(),
-    "arm_node 已启动，等待 arm_command 控制命令、start_recognition/start_pnp 参数触发或 cancel_recognition 参数取消");
+    "arm_node 已启动，等待 arm_command 控制命令、start_recognition/start_pnp/judge 参数触发或 cancel_recognition 参数取消");
 }
 
 ArmNode::~ArmNode()
@@ -291,7 +300,7 @@ ArmNode::~ArmNode()
 
 void ArmNode::onCommand(const std_msgs::msg::Int32::SharedPtr msg)
 {
-  // arm_command 整数命令映射：0 退出，1 箱子矩阵，2 箱子位置 PnP，5 色块正方形 PnP。
+  // arm_command 整数命令映射：0 退出，1 箱子矩阵，2 箱子位置 PnP，3 抓取判断，5 色块正方形 PnP。
   switch (msg->data) {
     case 0:
       RCLCPP_INFO(get_logger(), "收到退出命令");
@@ -302,6 +311,9 @@ void ArmNode::onCommand(const std_msgs::msg::Int32::SharedPtr msg)
       return;
     case 2:
       requestRecognition(RecognitionTask::Pnp, "arm_command");
+      return;
+    case 3:
+      requestRecognition(RecognitionTask::JudgeGrab, "arm_command");
       return;
     case 5:
       requestRecognition(RecognitionTask::ColorPnp, "arm_command");
@@ -319,8 +331,11 @@ rcl_interfaces::msg::SetParametersResult ArmNode::onParametersChanged(
   result.successful = true;
 
   bool start_recognition_requested = false;
+  bool stop_recognition_requested = false;
   bool start_pnp_requested = false;
   bool stop_pnp_requested = false;
+  bool judge_requested = false;
+  bool stop_judge_requested = false;
   bool cancel_requested = false;
 
   // 先汇总本批次参数变更的意图，再统一处理，避免同一回调内多次相互覆盖。
@@ -328,6 +343,7 @@ rcl_interfaces::msg::SetParametersResult ArmNode::onParametersChanged(
     const std::string & parameter_name = parameter.get_name();
     if (parameter_name != kStartRecognitionParameter &&
       parameter_name != kStartPnpParameter &&
+      parameter_name != kJudgeParameter &&
       parameter_name != kCancelRecognitionParameter)
     {
       continue;
@@ -341,13 +357,23 @@ rcl_interfaces::msg::SetParametersResult ArmNode::onParametersChanged(
 
     const bool value = parameter.as_bool();
     if (parameter_name == kStartRecognitionParameter) {
-      start_recognition_requested = value;
+      if (value) {
+        start_recognition_requested = true;
+      } else {
+        stop_recognition_requested = true;
+      }
     } else if (parameter_name == kStartPnpParameter) {
       // start_pnp 置真为触发，置假为停止当前 PnP 识别。
       if (value) {
         start_pnp_requested = true;
       } else {
         stop_pnp_requested = true;
+      }
+    } else if (parameter_name == kJudgeParameter) {
+      if (value) {
+        judge_requested = true;
+      } else {
+        stop_judge_requested = true;
       }
     } else if (parameter_name == kCancelRecognitionParameter) {
       cancel_requested = value;
@@ -366,14 +392,20 @@ rcl_interfaces::msg::SetParametersResult ArmNode::onParametersChanged(
     requestRecognition(RecognitionTask::Pnp, "start_pnp 参数");
   }
 
+  if (judge_requested) {
+    requestRecognition(RecognitionTask::JudgeGrab, "judge 参数");
+  }
+
+  if (stop_recognition_requested) {
+    stopRecognitionTask(RecognitionTask::BoxGrid, "start_recognition=false");
+  }
+
   if (stop_pnp_requested) {
-    std::lock_guard<std::mutex> lock(recognition_state_mutex_);
-    // 仅当当前确实在执行 PnP 任务时才响应停止，避免误停其他任务。
-    if (active_task_ && *active_task_ == RecognitionTask::Pnp) {
-      recognition_keep_running_.store(false);
-      destroyRecognitionUi();
-      RCLCPP_INFO(get_logger(), "已请求停止当前箱子位置识别，来源: start_pnp=false");
-    }
+    stopRecognitionTask(RecognitionTask::Pnp, "start_pnp=false");
+  }
+
+  if (stop_judge_requested) {
+    stopRecognitionTask(RecognitionTask::JudgeGrab, "judge=false");
   }
 
   return result;
@@ -406,6 +438,21 @@ bool ArmNode::requestRecognition(RecognitionTask task, const char * source)
   }
 
   RCLCPP_INFO(get_logger(), "已触发识别任务，来源: %s", source);
+  return true;
+}
+
+bool ArmNode::stopRecognitionTask(RecognitionTask task, const char * source)
+{
+  std::lock_guard<std::mutex> lock(recognition_state_mutex_);
+  const bool is_active_task = active_task_ && *active_task_ == task;
+  const bool is_pending_task = !active_task_ && vision_task_busy_.load() && pending_task_ == task;
+  if (!is_active_task && !is_pending_task) {
+    return false;
+  }
+
+  recognition_keep_running_.store(false);
+  destroyRecognitionUi();
+  RCLCPP_INFO(get_logger(), "已通过参数服务请求停止当前识别任务，来源: %s", source);
   return true;
 }
 
@@ -452,7 +499,7 @@ void ArmNode::visionWorker()
       active_task_.reset();
     }
     vision_task_busy_.store(false);
-    resetCancelRecognitionParameter();
+    resetControlParameters();
   }
 }
 
@@ -462,6 +509,8 @@ void ArmNode::handleCommand()
   try {
     if (active_task_ && *active_task_ == RecognitionTask::Pnp) {
       runPnp();
+    } else if (active_task_ && *active_task_ == RecognitionTask::JudgeGrab) {
+      runJudgeGrab();
     } else if (active_task_ && *active_task_ == RecognitionTask::ColorPnp) {
       runColorPnp();
     } else {
@@ -1039,14 +1088,63 @@ void ArmNode::updateVisionVarianceParameter(double variance_sum)
   }
 }
 
-void ArmNode::resetCancelRecognitionParameter()
+void ArmNode::resetControlParameters()
 {
-  // 每次任务结束后把取消参数复位为 false，便于下一轮重新触发取消。
+  // 控制参数均按边沿触发/停止使用，任务结束后统一复位，便于下一轮参数服务触发。
+  resetBoolParameter(kStartRecognitionParameter);
+  resetBoolParameter(kStartPnpParameter);
+  resetBoolParameter(kJudgeParameter);
+  resetBoolParameter(kCancelRecognitionParameter);
+}
+
+void ArmNode::resetBoolParameter(const char * parameter_name)
+{
   try {
-    set_parameter(rclcpp::Parameter(kCancelRecognitionParameter, false));
+    set_parameter(rclcpp::Parameter(parameter_name, false));
   } catch (const std::exception & exception) {
-    RCLCPP_WARN(get_logger(), "重置 cancel_recognition 参数失败: %s", exception.what());
+    RCLCPP_WARN(get_logger(), "重置 %s 参数失败: %s", parameter_name, exception.what());
   }
+}
+
+void ArmNode::runJudgeGrab()
+{
+  RCLCPP_INFO(get_logger(), "开始判断机械臂是否抓取到物块");
+
+  cv::Mat frame;
+  if (!readCameraFrame(frame, "抓取判断")) {
+    if (worker_running_.load() && recognition_keep_running_.load()) {
+      RCLCPP_WARN(get_logger(), "抓取判断未取得有效图像，按抓取失败发布 plane_dst");
+      publishJudgePlaneDistance(false);
+    }
+    GrabJudgeDetector::destroyPreviewWindows();
+    releaseCamera();
+    return;
+  }
+
+  const auto result = grab_judge_detector_->detectOnce(frame, true);
+  publishJudgePlaneDistance(result.grabbed);
+  recognition_keep_running_.store(false);
+  GrabJudgeDetector::destroyPreviewWindows();
+  releaseCamera();
+
+  RCLCPP_INFO(
+    get_logger(), "抓取判断边缘统计: 判定=%s，edge_pixels=%zu，edge_ratio=%.6f，threshold=%.6f，统计=%s",
+    result.grabbed ? "true" : "false",
+    result.edge_pixel_count,
+    result.edge_pixel_ratio,
+    result.edge_ratio_threshold,
+    result.stats_text.c_str());
+  RCLCPP_INFO(
+    get_logger(), "抓取判断已结束，结果: %s",
+    result.grabbed ? "成功抓取，已发布 plane_dst=0.05" : "未成功抓取，已发布 plane_dst=2.0");
+}
+
+bool ArmNode::publishJudgePlaneDistance(const bool grabbed)
+{
+  std_msgs::msg::Float32 message;
+  message.data = grabbed ? kJudgeSuccessPlaneDistance : kJudgeFailurePlaneDistance;
+  plane_dst_pub_->publish(message);
+  return true;
 }
 
 }  // namespace arm

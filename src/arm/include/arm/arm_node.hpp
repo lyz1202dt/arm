@@ -16,6 +16,7 @@
 
 #include <arm/box_grid_detector.hpp>
 #include <arm/color_pnp_detector.hpp>
+#include <arm/grab_judge_detector.hpp>
 #include <arm/pnp_detector.hpp>
 #include <geometry_msgs/msg/point.hpp>
 #include <opencv2/core/mat.hpp>
@@ -23,6 +24,7 @@
 #include <rcl_interfaces/msg/set_parameters_result.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <semaphore.h>
+#include <std_msgs/msg/float32.hpp>
 #include <std_msgs/msg/int32.hpp>
 #include <std_msgs/msg/int32_multi_array.hpp>
 
@@ -57,6 +59,7 @@ private:
   {
     BoxGrid,
     Pnp,
+    JudgeGrab,
     ColorPnp,
   };
 
@@ -81,6 +84,7 @@ private:
   rcl_interfaces::msg::SetParametersResult onParametersChanged(
     const std::vector<rclcpp::Parameter> & parameters);
   bool requestRecognition(RecognitionTask task, const char * source);
+  bool stopRecognitionTask(RecognitionTask task, const char * source);
   bool cancelRecognition(const char * source);
   void visionWorker();
   void handleCommand();
@@ -109,7 +113,11 @@ private:
   PnpWindowStats computePnpWindowStats() const;
   bool publishPnpPoint(double x, double y, double z);
   void updateVisionVarianceParameter(double variance_sum);
-  void resetCancelRecognitionParameter();
+  void resetControlParameters();
+  void resetBoolParameter(const char * parameter_name);
+
+  void runJudgeGrab();
+  bool publishJudgePlaneDistance(bool grabbed);
 
   void runColorPnp();
   bool publishColorPnpPoint(double x, double y, double z);
@@ -141,11 +149,13 @@ private:
   std::unique_ptr<BoxGridDetector> box_grid_detector_;
   std::unique_ptr<PnpDetector> pnp_detector_;
   std::unique_ptr<ColorPnpDetector> color_pnp_detector_;
+  std::unique_ptr<GrabJudgeDetector> grab_judge_detector_;
 
   rclcpp::Publisher<std_msgs::msg::Int32MultiArray>::SharedPtr box_grid_pub_;
   rclcpp::Publisher<std_msgs::msg::Int32>::SharedPtr pnp_box_id_pub_;
   rclcpp::Publisher<geometry_msgs::msg::Point>::SharedPtr pnp_pub_;
   rclcpp::Publisher<geometry_msgs::msg::Point>::SharedPtr color_pnp_pub_;
+  rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr plane_dst_pub_;
   rclcpp::Subscription<std_msgs::msg::Int32>::SharedPtr command_sub_;
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr parameter_callback_handle_;
 
