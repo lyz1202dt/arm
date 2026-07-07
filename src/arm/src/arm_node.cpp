@@ -777,7 +777,9 @@ void ArmNode::releaseCamera()
 void ArmNode::destroyRecognitionUi()
 {
   BoxGridDetector::destroyPreviewWindows();
+  GrabJudgeDetector::destroyPreviewWindows();
   cv::destroyAllWindows();
+  cv::waitKey(1);
 }
 
 void ArmNode::cleanupRecognitionResources()
@@ -1109,6 +1111,7 @@ void ArmNode::resetBoolParameter(const char * parameter_name)
 void ArmNode::runJudgeGrab()
 {
   RCLCPP_INFO(get_logger(), "开始判断机械臂是否抓取到物块");
+  GrabJudgeDetector::showWaitingPreview();
 
   cv::Mat frame;
   if (!readCameraFrame(frame, "抓取判断")) {
@@ -1116,16 +1119,20 @@ void ArmNode::runJudgeGrab()
       RCLCPP_WARN(get_logger(), "抓取判断未取得有效图像，按抓取失败发布 plane_dst");
       publishJudgePlaneDistance(false);
     }
-    GrabJudgeDetector::destroyPreviewWindows();
-    releaseCamera();
+    cleanupRecognitionResources();
+    return;
+  }
+
+  if (!worker_running_.load() || !recognition_keep_running_.load()) {
+    RCLCPP_INFO(get_logger(), "抓取判断在处理前已停止，立即关闭可视化窗口");
+    cleanupRecognitionResources();
     return;
   }
 
   const auto result = grab_judge_detector_->detectOnce(frame, true);
   publishJudgePlaneDistance(result.grabbed);
   recognition_keep_running_.store(false);
-  GrabJudgeDetector::destroyPreviewWindows();
-  releaseCamera();
+  cleanupRecognitionResources();
 
   RCLCPP_INFO(
     get_logger(), "抓取判断边缘统计: 判定=%s，edge_pixels=%zu，edge_ratio=%.6f，threshold=%.6f，统计=%s",

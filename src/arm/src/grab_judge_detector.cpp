@@ -13,6 +13,8 @@ namespace arm
 namespace
 {
 constexpr char kPreviewWindowName[] = "edge";
+constexpr int kPreviewHeight = 480;
+constexpr int kPreviewWidth = 640;
 constexpr int kGaussianKernelSize = 5;
 constexpr double kCannyLowThreshold = 60.0;
 constexpr double kCannyHighThreshold = 160.0;
@@ -63,6 +65,20 @@ std::mutex & previewWindowMutex()
   return mutex;
 }
 
+void flushWindowEvents()
+{
+  cv::waitKey(1);
+}
+
+cv::Mat makeWaitingPreviewFrame()
+{
+  cv::Mat preview(kPreviewHeight, kPreviewWidth, CV_8UC3, cv::Scalar(24, 24, 24));
+  cv::putText(
+    preview, "grab judge running", cv::Point(60, kPreviewHeight / 2),
+    cv::FONT_HERSHEY_SIMPLEX, 1.0, cv::Scalar(0, 255, 0), 2, cv::LINE_AA);
+  return preview;
+}
+
 void showPreviewFrame(const cv::Mat & frame)
 {
   if (frame.empty()) {
@@ -72,12 +88,17 @@ void showPreviewFrame(const cv::Mat & frame)
   std::lock_guard<std::mutex> lock(previewWindowMutex());
   cv::namedWindow(kPreviewWindowName, cv::WINDOW_NORMAL);
   cv::imshow(kPreviewWindowName, frame);
-  cv::waitKey(1);
+  flushWindowEvents();
 }
 
 }  // namespace
 
 GrabJudgeDetector::GrabJudgeDetector() = default;
+
+void GrabJudgeDetector::showWaitingPreview()
+{
+  showPreviewFrame(makeWaitingPreviewFrame());
+}
 
 GrabJudgeDetector::Result GrabJudgeDetector::detectOnce(
   const cv::Mat & frame, const bool show_preview) const
@@ -116,7 +137,7 @@ void GrabJudgeDetector::destroyPreviewWindows()
 {
   std::lock_guard<std::mutex> lock(previewWindowMutex());
   cv::destroyWindow(kPreviewWindowName);
-  cv::waitKey(1);
+  flushWindowEvents();
 }
 
 }  // namespace arm

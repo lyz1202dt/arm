@@ -25,6 +25,8 @@ public:
 
   GrabJudgeDetector();
 
+  // 任务刚触发时先创建预览窗口，避免首帧到达前看不到可视化界面。
+  static void showWaitingPreview();
   // 对单帧图像执行一次抓取判断；show_preview 为 true 时弹出可视化窗口。
   Result detectOnce(const cv::Mat & frame, bool show_preview = true) const;
   static void destroyPreviewWindows();
