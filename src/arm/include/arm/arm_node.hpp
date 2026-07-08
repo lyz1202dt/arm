@@ -61,6 +61,7 @@ private:
     Pnp,
     JudgeGrab,
     ColorPnp,
+    BoxIndex,
   };
 
   struct PnpWindowStats
@@ -107,6 +108,7 @@ private:
 
   void runPnp();
   bool publishPnpBoxIndex();
+  void runBoxIndex();
   void resetPnpWindow();
   void appendPnpSample(const PnpResult & result);
   bool hasFullPnpWindow() const;

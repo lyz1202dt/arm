@@ -40,6 +40,8 @@ constexpr char kStartRecognitionParameter[] = "start_recognition";
 constexpr char kStartPnpParameter[] = "start_pnp";
 // 触发抓取结果判断的布尔参数名。
 constexpr char kJudgeParameter[] = "judge";
+// 触发箱子索引识别的布尔参数名。
+constexpr char kBoxIndexParameter[] = "index";
 // 触发/停止色块正方形 PnP 的布尔参数名。
 constexpr char kColorPnpParameter[] = "Block";
 // 取消当前识别任务的布尔参数名。
@@ -222,6 +224,7 @@ ArmNode::ArmNode()
   declare_parameter<bool>(kStartRecognitionParameter, false);
   declare_parameter<bool>(kStartPnpParameter, false);
   declare_parameter<bool>(kJudgeParameter, false);
+  declare_parameter<bool>(kBoxIndexParameter, false);
   declare_parameter<bool>(kColorPnpParameter, false);
   declare_parameter<bool>(kCancelRecognitionParameter, false);
   declare_parameter<double>(kVisionVarianceParameter, 0.0);
@@ -287,7 +290,7 @@ ArmNode::ArmNode()
 
   RCLCPP_INFO(
     get_logger(),
-    "arm_node 已启动，等待 arm_command 控制命令、start_recognition/start_pnp/judge/Block 参数触发或 cancel_recognition 参数取消");
+    "arm_node 已启动，等待 arm_command 控制命令、start_recognition/start_pnp/judge/index/Block 参数触发或 cancel_recognition 参数取消");
 }
 
 ArmNode::~ArmNode()
@@ -303,7 +306,7 @@ ArmNode::~ArmNode()
 
 void ArmNode::onCommand(const std_msgs::msg::Int32::SharedPtr msg)
 {
-  // arm_command 整数命令映射：0 退出，1 箱子矩阵，2 箱子位置 PnP，3 抓取判断，5 色块正方形 PnP。
+  // arm_command 整数命令映射：0 退出，1 箱子矩阵，2 箱子位置 PnP，3 抓取判断，4 箱子索引，5 色块正方形 PnP。
   switch (msg->data) {
     case 0:
       RCLCPP_INFO(get_logger(), "收到退出命令");
@@ -317,6 +320,9 @@ void ArmNode::onCommand(const std_msgs::msg::Int32::SharedPtr msg)
       return;
     case 3:
       requestRecognition(RecognitionTask::JudgeGrab, "arm_command");
+      return;
+    case 4:
+      requestRecognition(RecognitionTask::BoxIndex, "arm_command");
       return;
     case 5:
       requestRecognition(RecognitionTask::ColorPnp, "arm_command");
@@ -339,6 +345,8 @@ rcl_interfaces::msg::SetParametersResult ArmNode::onParametersChanged(
   bool stop_pnp_requested = false;
   bool judge_requested = false;
   bool stop_judge_requested = false;
+  bool box_index_requested = false;
+  bool stop_box_index_requested = false;
   bool color_pnp_requested = false;
   bool stop_color_pnp_requested = false;
   bool cancel_requested = false;
@@ -349,6 +357,7 @@ rcl_interfaces::msg::SetParametersResult ArmNode::onParametersChanged(
     if (parameter_name != kStartRecognitionParameter &&
       parameter_name != kStartPnpParameter &&
       parameter_name != kJudgeParameter &&
+      parameter_name != kBoxIndexParameter &&
       parameter_name != kColorPnpParameter &&
       parameter_name != kCancelRecognitionParameter)
     {
@@ -381,6 +390,12 @@ rcl_interfaces::msg::SetParametersResult ArmNode::onParametersChanged(
       } else {
         stop_judge_requested = true;
       }
+    } else if (parameter_name == kBoxIndexParameter) {
+      if (value) {
+        box_index_requested = true;
+      } else {
+        stop_box_index_requested = true;
+      }
     } else if (parameter_name == kColorPnpParameter) {
       // Block 置真为触发色块正方形 PnP，置假为停止当前色块正方形 PnP。
       if (value) {
@@ -409,6 +424,10 @@ rcl_interfaces::msg::SetParametersResult ArmNode::onParametersChanged(
     requestRecognition(RecognitionTask::JudgeGrab, "judge 参数");
   }
 
+  if (box_index_requested) {
+    requestRecognition(RecognitionTask::BoxIndex, "index 参数");
+  }
+
   if (color_pnp_requested) {
     requestRecognition(RecognitionTask::ColorPnp, "Block 参数");
   }
@@ -423,6 +442,10 @@ rcl_interfaces::msg::SetParametersResult ArmNode::onParametersChanged(
 
   if (stop_judge_requested) {
     stopRecognitionTask(RecognitionTask::JudgeGrab, "judge=false");
+  }
+
+  if (stop_box_index_requested) {
+    stopRecognitionTask(RecognitionTask::BoxIndex, "index=false");
   }
 
   if (stop_color_pnp_requested) {
@@ -513,6 +536,8 @@ void ArmNode::visionWorker()
     }
 
     handleCommand();
+    const bool shutdown_after_task =
+      active_task_ && *active_task_ == RecognitionTask::BoxIndex;
 
     // 任务结束后清空活动任务标记并复位忙状态，等待下一次触发。
     {
@@ -520,6 +545,13 @@ void ArmNode::visionWorker()
       active_task_.reset();
     }
     vision_task_busy_.store(false);
+    if (shutdown_after_task) {
+      worker_running_.store(false);
+      recognition_keep_running_.store(false);
+      RCLCPP_INFO(get_logger(), "箱子索引任务完成，关闭 arm_node");
+      rclcpp::shutdown();
+      break;
+    }
     resetControlParameters();
   }
 }
@@ -532,6 +564,8 @@ void ArmNode::handleCommand()
       runPnp();
     } else if (active_task_ && *active_task_ == RecognitionTask::JudgeGrab) {
       runJudgeGrab();
+    } else if (active_task_ && *active_task_ == RecognitionTask::BoxIndex) {
+      runBoxIndex();
     } else if (active_task_ && *active_task_ == RecognitionTask::ColorPnp) {
       runColorPnp();
     } else {
@@ -1017,6 +1051,16 @@ bool ArmNode::publishPnpBoxIndex()
   return false;
 }
 
+void ArmNode::runBoxIndex()
+{
+  RCLCPP_INFO(get_logger(), "开始识别箱子索引");
+  if (publishPnpBoxIndex()) {
+    RCLCPP_INFO(get_logger(), "箱子索引识别已结束");
+  }
+  recognition_keep_running_.store(false);
+  cleanupRecognitionResources();
+}
+
 void ArmNode::resetPnpWindow()
 {
   pnp_window_.clear();
@@ -1117,6 +1161,7 @@ void ArmNode::resetControlParameters()
   resetBoolParameter(kStartRecognitionParameter);
   resetBoolParameter(kStartPnpParameter);
   resetBoolParameter(kJudgeParameter);
+  resetBoolParameter(kBoxIndexParameter);
   resetBoolParameter(kColorPnpParameter);
   resetBoolParameter(kCancelRecognitionParameter);
 }

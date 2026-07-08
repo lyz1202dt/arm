@@ -25,7 +25,12 @@ const Detection * findLargestDetection(const std::vector<Detection> & detections
 
   return &*std::max_element(
     detections.begin(), detections.end(), [](const Detection & lhs, const Detection & rhs) {
-      return lhs.box.area() < rhs.box.area();
+      const int lhs_area = lhs.box.area();
+      const int rhs_area = rhs.box.area();
+      if (lhs_area != rhs_area) {
+        return lhs_area < rhs_area;
+      }
+      return lhs.confidence < rhs.confidence;
     });
 }
 
