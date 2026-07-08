@@ -1,85 +1,61 @@
-// 实现基于四个 LAB 色块的正方形角点提取与 solvePnP 中心点位姿估计流程。
+// 实现参考 BoxIdentify 的色块正方形角点提取与 solvePnP 中心点位姿估计流程。
 #include <arm/color_pnp_detector.hpp>
 
 #include <algorithm>
 #include <cmath>
+#include <string>
+
+#include <opencv2/calib3d.hpp>
 #include <opencv2/highgui.hpp>
+#include <opencv2/imgproc.hpp>
 
 namespace arm
 {
 namespace
 {
-// 正方形边长占位符，单位米；实际测量后请直接修改此处。
-constexpr float kSquareSide = 0.10F;
+constexpr float kSquareSide = 0.25F;
+constexpr double kMinContourArea = 1000.0;
+constexpr double kApproxEpsilonRatio = 0.02;
+constexpr double kMinAreaRatio = 0.8;
+constexpr double kMaxAreaRatio = 1.2;
+constexpr float kMinCornerAngle = 30.0F;
+constexpr float kMaxCornerAngle = 150.0F;
+constexpr char kPreviewWindowName[] = "color_pnp";
+constexpr char kEdgeWindowName[] = "color_pnp_edge";
 
-// 单个色块在标准 CIELAB 尺度下的阈值（L:0~100，a/b:-128~127）。
-struct CieLabThreshold
+void showPreviewFrames(const cv::Mat & preview, const cv::Mat & edges)
 {
-  double l_min;
-  double l_max;
-  double a_min;
-  double a_max;
-  double b_min;
-  double b_max;
-};
-
-// 四个色块的 LAB 阈值，顺序与正方形四角的颜色一一对应（具体角位由几何排序决定）。
-constexpr std::array<CieLabThreshold, 4> kCieLabThresholds{{
-  {43, 68, 7, 70, 0, 86},
-  {0, 52, -37, 36, -80, -15},
-  {57, 79, -30, 20, -17, 7},
-  {47, 74, -88, -25, -1, 52},
-}};
-
-// 把数值限制在 OpenCV 8 位通道的有效区间 [0, 255]。
-double clampToByte(double value)
-{
-  return std::max(0.0, std::min(255.0, value));
+  cv::imshow(kPreviewWindowName, preview);
+  cv::imshow(kEdgeWindowName, edges);
+  cv::waitKey(1);
 }
 
 }  // namespace
 
 ColorPnpDetector::ColorPnpDetector()
-: morph_kernel_(cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(5, 5)))
+: clahe_(cv::createCLAHE(2.0)),
+  dilate_kernel_(cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3)))
 {
   initPnpParameters();
-  initColorThresholds();
 }
 
 void ColorPnpDetector::initPnpParameters()
 {
   camera_matrix_ = (cv::Mat_<double>(3, 3) <<
-    330.732920, 0.000000, 323.284477,
-    0.000000, 330.604624, 235.624095,
+    331.108119, 0.000000, 329.710143,
+    0.000000, 331.215455, 243.548501,
     0.000000, 0.000000, 1.000000);
 
   dist_coeffs_ = (cv::Mat_<double>(1, 5) <<
-    -0.015437, -0.017894, -0.000542, 0.001233, 0.000000);
+    -0.017538, -0.016338, -0.001018, -0.000804, 0.000000);
 
   const float half = kSquareSide / 2.0F;
   object_points_.clear();
-  // 正方形以中心为原点平放于 Z=0 平面，四角顺序为左上、右上、右下、左下，
-  // 因而 solvePnP 解出的平移向量即为正方形中心的空间坐标。
-  object_points_.push_back(cv::Point3f(-half, -half, 0));
-  object_points_.push_back(cv::Point3f(half, -half, 0));
-  object_points_.push_back(cv::Point3f(half, half, 0));
-  object_points_.push_back(cv::Point3f(-half, half, 0));
-}
-
-void ColorPnpDetector::initColorThresholds()
-{
-  for (std::size_t i = 0; i < color_thresholds_.size(); ++i) {
-    const CieLabThreshold & src = kCieLabThresholds[i];
-    // 标准 CIELAB 到 OpenCV 8 位 LAB 的换算：L*255/100，a/b 各加 128。
-    color_thresholds_[i].lower = cv::Scalar(
-      clampToByte(src.l_min * 255.0 / 100.0),
-      clampToByte(src.a_min + 128.0),
-      clampToByte(src.b_min + 128.0));
-    color_thresholds_[i].upper = cv::Scalar(
-      clampToByte(src.l_max * 255.0 / 100.0),
-      clampToByte(src.a_max + 128.0),
-      clampToByte(src.b_max + 128.0));
-  }
+  // 正方形以中心为原点平放于 Z=0 平面，四角顺序为左上、右上、右下、左下。
+  object_points_.push_back(cv::Point3f(-half, -half, 0.0F));
+  object_points_.push_back(cv::Point3f(half, -half, 0.0F));
+  object_points_.push_back(cv::Point3f(half, half, 0.0F));
+  object_points_.push_back(cv::Point3f(-half, half, 0.0F));
 }
 
 std::optional<PnpResult> ColorPnpDetector::detectOnce(const cv::Mat & frame)
@@ -88,89 +64,129 @@ std::optional<PnpResult> ColorPnpDetector::detectOnce(const cv::Mat & frame)
     return std::nullopt;
   }
 
-  cv::Mat preview = frame.clone();
+  cv::Mat undistorted;
+  cv::undistort(frame, undistorted, camera_matrix_, dist_coeffs_);
 
-  cv::Mat lab;
-  cv::cvtColor(frame, lab, cv::COLOR_BGR2Lab);
+  cv::Mat preview = undistorted.clone();
 
-  std::vector<cv::Point2f> corners;
-  corners.reserve(color_thresholds_.size());
-  for (const auto & threshold : color_thresholds_) {
-    const auto centroid = findColorCentroid(lab, threshold);
-    if (!centroid) {
-      // 任一色块缺失都无法构成正方形，放弃本帧。
-      cv::imshow("...", preview);
-      cv::waitKey(1);
-      return std::nullopt;
-    }
-    corners.push_back(*centroid);
+  cv::Mat gray;
+  cv::cvtColor(undistorted, gray, cv::COLOR_BGR2GRAY);
+  cv::GaussianBlur(gray, gray, cv::Size(5, 5), 10, 20);
+  clahe_->apply(gray, gray);
+
+  cv::Mat edges;
+  cv::Canny(gray, edges, 50, 150);
+
+  std::vector<cv::Point2f> corners = checkRect(edges);
+  if (corners.size() != 4) {
+    showPreviewFrames(preview, edges);
+    return std::nullopt;
   }
 
   corners = sortSquarePoints(corners);
 
+  for (int i = 0; i < 4; ++i) {
+    cv::line(preview, corners[i], corners[(i + 1) % 4], cv::Scalar(0, 255, 0), 3);
+    cv::circle(preview, corners[i], 8, cv::Scalar(0, 0, 255), -1);
+    cv::putText(
+      preview, std::to_string(i), corners[i] + cv::Point2f(5.0F, 5.0F),
+      cv::FONT_HERSHEY_SIMPLEX, 0.8, cv::Scalar(255, 255, 255), 2);
+  }
+
+  std::vector<cv::Point2f> normalized_points;
+  const cv::Mat zero_dist_coeffs = cv::Mat::zeros(dist_coeffs_.size(), dist_coeffs_.type());
+  cv::undistortPoints(corners, normalized_points, camera_matrix_, zero_dist_coeffs);
+
   cv::Mat rvec;
   cv::Mat tvec;
   const bool success = cv::solvePnP(
-    object_points_, corners, camera_matrix_, dist_coeffs_, rvec, tvec, false,
-    cv::SOLVEPNP_ITERATIVE);
+    object_points_, normalized_points, cv::Mat::eye(3, 3, CV_64F),
+    cv::Mat::zeros(4, 1, CV_64F), rvec, tvec, false, cv::SOLVEPNP_ITERATIVE);
 
   if (!success || tvec.empty()) {
-    cv::imshow("...", preview);
-    cv::waitKey(1);
+    showPreviewFrames(preview, edges);
     return std::nullopt;
   }
 
-  for (int i = 0; i < 4; ++i) {
-    const cv::Point start = corners[i];
-    const cv::Point end = corners[(i + 1) % 4];
-    cv::line(preview, start, end, cv::Scalar(0, 255, 0), 2);
-    cv::circle(preview, start, 4, cv::Scalar(0, 0, 255), -1);
-  }
-  cv::imshow("...", preview);
-  cv::waitKey(1);
+  cv::drawFrameAxes(
+    preview, camera_matrix_, zero_dist_coeffs, rvec, tvec, 0.05);
+  showPreviewFrames(preview, edges);
 
   return PnpResult{tvec.at<double>(0, 0), tvec.at<double>(1, 0), tvec.at<double>(2, 0)};
 }
 
-std::optional<cv::Point2f> ColorPnpDetector::findColorCentroid(
-  const cv::Mat & lab, const LabThreshold & threshold) const
+std::vector<cv::Point2f> ColorPnpDetector::checkRect(cv::Mat & edge) const
 {
-  cv::Mat mask;
-  cv::inRange(lab, threshold.lower, threshold.upper, mask);
-
-  // 形态学开运算去除零散噪点，闭运算填补色块内部空洞。
-  cv::morphologyEx(mask, mask, cv::MORPH_OPEN, morph_kernel_);
-  cv::morphologyEx(mask, mask, cv::MORPH_CLOSE, morph_kernel_);
+  cv::dilate(edge, edge, dilate_kernel_);
 
   std::vector<std::vector<cv::Point>> contours;
-  cv::findContours(mask, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+  std::vector<cv::Vec4i> hierarchy;
+  cv::findContours(edge, contours, hierarchy, cv::RETR_TREE, cv::CHAIN_APPROX_SIMPLE);
 
   double best_area = 0.0;
-  const std::vector<cv::Point> * best_contour = nullptr;
+  std::vector<cv::Point2f> best_rect_points;
+
   for (const auto & contour : contours) {
     const double area = cv::contourArea(contour);
-    // 过滤过小连通域，避免噪声被误判为色块。
-    if (area < 100.0) {
+    if (area < kMinContourArea) {
       continue;
     }
+
+    std::vector<cv::Point2f> approx;
+    const double epsilon = kApproxEpsilonRatio * cv::arcLength(contour, true);
+    cv::approxPolyDP(contour, approx, epsilon, true);
+
+    if (approx.size() != 4 || !cv::isContourConvex(approx)) {
+      continue;
+    }
+
+    const double approx_area = cv::contourArea(approx);
+    if (approx_area < 1.0) {
+      continue;
+    }
+
+    const double area_ratio = area / approx_area;
+    if (area_ratio < kMinAreaRatio || area_ratio > kMaxAreaRatio) {
+      continue;
+    }
+
+    std::vector<float> angles;
+    angles.reserve(4);
+    for (int j = 0; j < 4; ++j) {
+      const cv::Point2f a = approx[j];
+      const cv::Point2f b = approx[(j + 1) % 4];
+      const cv::Point2f c = approx[(j + 2) % 4];
+      const cv::Point2f v1 = a - b;
+      const cv::Point2f v2 = c - b;
+
+      const float len1 = std::sqrt(v1.x * v1.x + v1.y * v1.y);
+      const float len2 = std::sqrt(v2.x * v2.x + v2.y * v2.y);
+      if (len1 < 1e-6F || len2 < 1e-6F) {
+        continue;
+      }
+
+      float cos_value = (v1.x * v2.x + v1.y * v2.y) / (len1 * len2);
+      cos_value = std::clamp(cos_value, -1.0F, 1.0F);
+      angles.push_back(std::acos(cos_value) * 180.0F / CV_PI);
+    }
+
+    if (angles.empty()) {
+      continue;
+    }
+
+    const float min_angle = *std::min_element(angles.begin(), angles.end());
+    const float max_angle = *std::max_element(angles.begin(), angles.end());
+    if (min_angle < kMinCornerAngle || max_angle > kMaxCornerAngle) {
+      continue;
+    }
+
     if (area > best_area) {
       best_area = area;
-      best_contour = &contour;
+      best_rect_points = approx;
     }
   }
 
-  if (best_contour == nullptr) {
-    return std::nullopt;
-  }
-
-  const cv::Moments moments = cv::moments(*best_contour);
-  if (std::abs(moments.m00) < 1e-6) {
-    return std::nullopt;
-  }
-
-  return cv::Point2f(
-    static_cast<float>(moments.m10 / moments.m00),
-    static_cast<float>(moments.m01 / moments.m00));
+  return best_rect_points;
 }
 
 std::vector<cv::Point2f> ColorPnpDetector::sortSquarePoints(std::vector<cv::Point2f> points)
@@ -185,7 +201,6 @@ std::vector<cv::Point2f> ColorPnpDetector::sortSquarePoints(std::vector<cv::Poin
   }
   center *= 0.25F;
 
-  // 先按相对中心点的极角排序，确保四个角按统一方向排列。
   std::sort(points.begin(), points.end(), [center](const cv::Point2f & lhs, const cv::Point2f & rhs) {
     return std::atan2(lhs.y - center.y, lhs.x - center.x) <
            std::atan2(rhs.y - center.y, rhs.x - center.x);
@@ -201,7 +216,6 @@ std::vector<cv::Point2f> ColorPnpDetector::sortSquarePoints(std::vector<cv::Poin
     }
   }
 
-  // 把左上角旋转到首位，得到与 object_points_ 对应的稳定点序。
   std::vector<cv::Point2f> sorted(4);
   for (int i = 0; i < 4; ++i) {
     sorted[i] = points[(top_left_index + i) % 4];

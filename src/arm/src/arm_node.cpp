@@ -40,6 +40,8 @@ constexpr char kStartRecognitionParameter[] = "start_recognition";
 constexpr char kStartPnpParameter[] = "start_pnp";
 // 触发抓取结果判断的布尔参数名。
 constexpr char kJudgeParameter[] = "judge";
+// 触发/停止色块正方形 PnP 的布尔参数名。
+constexpr char kColorPnpParameter[] = "Block";
 // 取消当前识别任务的布尔参数名。
 constexpr char kCancelRecognitionParameter[] = "cancel_recognition";
 // 对外暴露当前识别稳定度（方差和）的浮点参数名。
@@ -220,6 +222,7 @@ ArmNode::ArmNode()
   declare_parameter<bool>(kStartRecognitionParameter, false);
   declare_parameter<bool>(kStartPnpParameter, false);
   declare_parameter<bool>(kJudgeParameter, false);
+  declare_parameter<bool>(kColorPnpParameter, false);
   declare_parameter<bool>(kCancelRecognitionParameter, false);
   declare_parameter<double>(kVisionVarianceParameter, 0.0);
 
@@ -284,7 +287,7 @@ ArmNode::ArmNode()
 
   RCLCPP_INFO(
     get_logger(),
-    "arm_node 已启动，等待 arm_command 控制命令、start_recognition/start_pnp/judge 参数触发或 cancel_recognition 参数取消");
+    "arm_node 已启动，等待 arm_command 控制命令、start_recognition/start_pnp/judge/Block 参数触发或 cancel_recognition 参数取消");
 }
 
 ArmNode::~ArmNode()
@@ -336,6 +339,8 @@ rcl_interfaces::msg::SetParametersResult ArmNode::onParametersChanged(
   bool stop_pnp_requested = false;
   bool judge_requested = false;
   bool stop_judge_requested = false;
+  bool color_pnp_requested = false;
+  bool stop_color_pnp_requested = false;
   bool cancel_requested = false;
 
   // 先汇总本批次参数变更的意图，再统一处理，避免同一回调内多次相互覆盖。
@@ -344,6 +349,7 @@ rcl_interfaces::msg::SetParametersResult ArmNode::onParametersChanged(
     if (parameter_name != kStartRecognitionParameter &&
       parameter_name != kStartPnpParameter &&
       parameter_name != kJudgeParameter &&
+      parameter_name != kColorPnpParameter &&
       parameter_name != kCancelRecognitionParameter)
     {
       continue;
@@ -375,6 +381,13 @@ rcl_interfaces::msg::SetParametersResult ArmNode::onParametersChanged(
       } else {
         stop_judge_requested = true;
       }
+    } else if (parameter_name == kColorPnpParameter) {
+      // Block 置真为触发色块正方形 PnP，置假为停止当前色块正方形 PnP。
+      if (value) {
+        color_pnp_requested = true;
+      } else {
+        stop_color_pnp_requested = true;
+      }
     } else if (parameter_name == kCancelRecognitionParameter) {
       cancel_requested = value;
     }
@@ -396,6 +409,10 @@ rcl_interfaces::msg::SetParametersResult ArmNode::onParametersChanged(
     requestRecognition(RecognitionTask::JudgeGrab, "judge 参数");
   }
 
+  if (color_pnp_requested) {
+    requestRecognition(RecognitionTask::ColorPnp, "Block 参数");
+  }
+
   if (stop_recognition_requested) {
     stopRecognitionTask(RecognitionTask::BoxGrid, "start_recognition=false");
   }
@@ -406,6 +423,10 @@ rcl_interfaces::msg::SetParametersResult ArmNode::onParametersChanged(
 
   if (stop_judge_requested) {
     stopRecognitionTask(RecognitionTask::JudgeGrab, "judge=false");
+  }
+
+  if (stop_color_pnp_requested) {
+    stopRecognitionTask(RecognitionTask::ColorPnp, "Block=false");
   }
 
   return result;
@@ -933,7 +954,7 @@ void ArmNode::runColorPnp()
 
     const auto result = color_pnp_detector_->detectOnce(frame);
     if (!result) {
-      // 本帧未提取到完整四色块，清空窗口重新累积并标记为不稳定。
+      // 本帧未提取到完整正方形轮廓，清空窗口重新累积并标记为不稳定。
       pnp_window_.clear();
       updateVisionVarianceParameter(10.0);
       continue;
@@ -958,7 +979,7 @@ void ArmNode::runColorPnp()
   }
 
   cleanupRecognitionResources();
-  RCLCPP_INFO(get_logger(), "色块正方形识别已结束，继续等待下一次外部命令触发");
+  RCLCPP_INFO(get_logger(), "色块正方形识别已结束，继续等待下一次外部触发");
 }
 
 bool ArmNode::publishColorPnpPoint(double x, double y, double z)
@@ -1096,6 +1117,7 @@ void ArmNode::resetControlParameters()
   resetBoolParameter(kStartRecognitionParameter);
   resetBoolParameter(kStartPnpParameter);
   resetBoolParameter(kJudgeParameter);
+  resetBoolParameter(kColorPnpParameter);
   resetBoolParameter(kCancelRecognitionParameter);
 }
 
