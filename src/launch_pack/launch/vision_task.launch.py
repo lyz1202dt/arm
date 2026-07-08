@@ -9,9 +9,4 @@ def generate_launch_description():
             executable='arm_node',
             output='screen',
         ),
-        Node(
-            package='arithmetic_problem',
-            executable='arithmetic_problem',
-            output='screen',
-        ),
     ])
