@@ -20,6 +20,7 @@
 #include <arm/pnp_detector.hpp>
 #include <geometry_msgs/msg/point.hpp>
 #include <opencv2/core/mat.hpp>
+#include <opencv2/core/types.hpp>
 #include <opencv2/videoio.hpp>
 #include <rcl_interfaces/msg/set_parameters_result.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -42,6 +43,7 @@ public:
 
   bool post() noexcept;
   bool wait() noexcept;
+  bool tryWait() noexcept;
 
 private:
   sem_t semaphore_{};
@@ -81,6 +83,15 @@ private:
     double saturated_ratio{};
   };
 
+  struct ExposureAdjustment
+  {
+    double target_brightness{};
+    double exposure_ratio{};
+    double target_exposure{};
+    double smoothed_exposure{};
+    double filter_alpha{};
+  };
+
   void onCommand(const std_msgs::msg::Int32::SharedPtr msg);
   rcl_interfaces::msg::SetParametersResult onParametersChanged(
     const std::vector<rclcpp::Parameter> & parameters);
@@ -88,14 +99,27 @@ private:
   bool stopRecognitionTask(RecognitionTask task, const char * source);
   bool cancelRecognition(const char * source);
   void visionWorker();
+  bool runIdleExposureAdjustment();
   void handleCommand();
 
   std::string cameraSourceLabel() const;
   bool openCamera();
   void configureCameraAfterOpen();
-  bool calibrateCameraExposure();
+  bool calibrateCameraExposure(
+    const std::optional<cv::Rect> & priority_roi = std::nullopt,
+    const char * context = "箱子矩阵识别前");
+  bool preparePnpExposureFromFirstDetection();
   bool readExposureCalibrationFrame(cv::Mat & frame);
-  ExposureStats computeExposureStats(const cv::Mat & frame) const;
+  cv::Rect expandedExposureRoi(const cv::Rect & roi, const cv::Size & image_size) const;
+  ExposureStats computeExposureStats(
+    const cv::Mat & frame,
+    const std::optional<cv::Rect> & priority_roi = std::nullopt,
+    bool use_spatial_weights = true) const;
+  bool isExposureTargetReached(const ExposureStats & stats) const;
+  ExposureAdjustment calculateExposureAdjustment(
+    double exposure,
+    const ExposureStats & stats,
+    int iteration) const;
   bool setCameraExposure(double exposure);
   double clampCameraExposure(double exposure) const;
   void releaseCamera();
@@ -129,6 +153,7 @@ private:
   cv::VideoCapture camera_;
   bool exposure_calibration_enabled_{true};
   bool has_calibrated_exposure_{false};
+  bool has_box_grid_calibrated_exposure_{false};
   double calibrated_exposure_{0.0};
   double exposure_min_{5.0};
   double exposure_max_{300.0};
@@ -147,6 +172,8 @@ private:
   double exposure_center_weight_{1.5};
   double exposure_lower_weight_{1.2};
   double exposure_lower_start_ratio_{0.45};
+  double pnp_exposure_roi_weight_{12.0};
+  double pnp_exposure_roi_expand_ratio_{0.20};
   int exposure_calibration_max_iterations_{25};
   std::unique_ptr<BoxGridDetector> box_grid_detector_;
   std::unique_ptr<PnpDetector> pnp_detector_;

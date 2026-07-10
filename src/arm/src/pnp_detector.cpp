@@ -176,12 +176,22 @@ std::optional<PnpResult> PnpDetector::detectOnce(const cv::Mat & frame)
 
 std::optional<int> PnpDetector::detectBoxIndex(const cv::Mat & frame)
 {
+  const auto target = detectPrimaryTarget(frame);
+  if (!target) {
+    return std::nullopt;
+  }
+
+  return target->class_id;
+}
+
+std::optional<PnpDetectionTarget> PnpDetector::detectPrimaryTarget(const cv::Mat & frame)
+{
   if (frame.empty()) {
     return std::nullopt;
   }
 
   const cv::Mat gamma_frame = applyGammaCorrection(frame);
-  // 箱子索引阶段也走同一套去畸变与预览逻辑，保证 start_pnp 触发后立刻有画面。
+  // YOLO 目标框走同一套去畸变与预览逻辑，保证曝光测光、索引发布和 PnP 坐标系一致。
   cv::Mat undistorted_frame = makeUndistortedFrame(gamma_frame);
   cv::Mat preview = undistorted_frame.clone();
   const auto detections = inference_->run(undistorted_frame);
@@ -192,7 +202,10 @@ std::optional<int> PnpDetector::detectBoxIndex(const cv::Mat & frame)
     return std::nullopt;
   }
 
-  return largest_detection->class_id;
+  return PnpDetectionTarget{
+    largest_detection->class_id,
+    largest_detection->confidence,
+    largest_detection->box};
 }
 
 void PnpDetector::initPnpParameters()

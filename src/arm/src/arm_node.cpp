@@ -84,6 +84,10 @@ constexpr char kExposureCenterWeightParameter[] = "exposure_center_weight";
 constexpr char kExposureLowerWeightParameter[] = "exposure_lower_weight";
 // 中心朝上区域加权开始位置，0 为顶部、1 为底部；保留参数名以兼容已有配置。
 constexpr char kExposureLowerStartRatioParameter[] = "exposure_lower_start_ratio";
+// PnP 首帧 YOLO 目标框测光权重，数值越大越优先保证目标区域曝光。
+constexpr char kPnpExposureRoiWeightParameter[] = "pnp_exposure_roi_weight";
+// PnP 首帧 YOLO 目标框测光外扩比例，给曝光留出目标边缘余量。
+constexpr char kPnpExposureRoiExpandRatioParameter[] = "pnp_exposure_roi_expand_ratio";
 // 启动曝光校准最大迭代次数。
 constexpr char kExposureCalibrationMaxIterationsParameter[] =
   "exposure_calibration_max_iterations";
@@ -178,6 +182,17 @@ bool CommandSemaphore::wait() noexcept
   return true;
 }
 
+bool CommandSemaphore::tryWait() noexcept
+{
+  while (sem_trywait(&semaphore_) != 0) {
+    if (errno == EINTR) {
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
 ArmNode::ArmNode()
 : Node("arm_node")
 {
@@ -219,6 +234,10 @@ ArmNode::ArmNode()
     kExposureLowerWeightParameter, exposure_lower_weight_);
   exposure_lower_start_ratio_ = declare_parameter<double>(
     kExposureLowerStartRatioParameter, exposure_lower_start_ratio_);
+  pnp_exposure_roi_weight_ = declare_parameter<double>(
+    kPnpExposureRoiWeightParameter, pnp_exposure_roi_weight_);
+  pnp_exposure_roi_expand_ratio_ = declare_parameter<double>(
+    kPnpExposureRoiExpandRatioParameter, pnp_exposure_roi_expand_ratio_);
   exposure_calibration_max_iterations_ = declare_parameter<int>(
     kExposureCalibrationMaxIterationsParameter, exposure_calibration_max_iterations_);
   declare_parameter<bool>(kStartRecognitionParameter, false);
@@ -250,6 +269,8 @@ ArmNode::ArmNode()
   exposure_center_weight_ = std::max(0.0, exposure_center_weight_);
   exposure_lower_weight_ = std::max(0.0, exposure_lower_weight_);
   exposure_lower_start_ratio_ = std::clamp(exposure_lower_start_ratio_, 0.0, 1.0);
+  pnp_exposure_roi_weight_ = std::max(0.0, pnp_exposure_roi_weight_);
+  pnp_exposure_roi_expand_ratio_ = std::max(0.0, pnp_exposure_roi_expand_ratio_);
   exposure_calibration_max_iterations_ = std::max(1, exposure_calibration_max_iterations_);
 
   const cv::String resolved_name_model_path = resolveModelPath(name_model_path);
@@ -507,7 +528,6 @@ bool ArmNode::cancelRecognition(const char * source)
   destroyRecognitionUi();
 
   if (!vision_task_busy_.load()) {
-    releaseCamera();
     RCLCPP_INFO(get_logger(), "当前没有正在执行的识别任务，取消来源: %s", source);
     return false;
   }
@@ -518,15 +538,21 @@ bool ArmNode::cancelRecognition(const char * source)
 
 void ArmNode::visionWorker()
 {
-  // 后台识别线程：阻塞等待信号量唤醒，逐个串行执行被触发的识别任务。
+  // 后台识别线程：空闲时持续执行自定义曝光，收到触发信号后串行执行识别任务。
   while (worker_running_.load()) {
-    if (!command_signal_.wait()) {
-      RCLCPP_ERROR(get_logger(), "等待识别任务信号量失败");
-      continue;
+    bool has_command = false;
+    if (exposure_calibration_enabled_) {
+      has_command = runIdleExposureAdjustment();
+    } else {
+      has_command = command_signal_.wait();
+      if (!has_command) {
+        RCLCPP_ERROR(get_logger(), "等待识别任务信号量失败");
+        continue;
+      }
     }
 
     // 析构阶段会 post 信号量并置位退出标志，这里需再次检查以便及时收尾。
-    if (!worker_running_.load()) {
+    if (!has_command || !worker_running_.load()) {
       break;
     }
 
@@ -554,6 +580,66 @@ void ArmNode::visionWorker()
     }
     resetControlParameters();
   }
+}
+
+bool ArmNode::runIdleExposureAdjustment()
+{
+  int iteration = 0;
+  bool exposure_initialized = false;
+  double exposure = has_calibrated_exposure_ ? calibrated_exposure_ : exposure_initial_;
+
+  while (worker_running_.load() && rclcpp::ok()) {
+    if (command_signal_.tryWait()) {
+      return true;
+    }
+
+    if (!openCamera()) {
+      releaseCamera();
+      std::this_thread::sleep_for(kCameraReadRetryDelay);
+      continue;
+    }
+
+    if (!exposure_initialized) {
+      const double current_exposure = camera_.get(cv::CAP_PROP_EXPOSURE);
+      if (std::isfinite(current_exposure) &&
+        current_exposure >= exposure_min_ && current_exposure <= exposure_max_)
+      {
+        exposure = current_exposure;
+      }
+      exposure = clampCameraExposure(exposure);
+      if (!setCameraExposure(exposure)) {
+        RCLCPP_WARN_ONCE(get_logger(), "摄像头不支持通过 OpenCV 设置空闲自动曝光值");
+      }
+      exposure_initialized = true;
+    }
+
+    cv::Mat frame;
+    if (!camera_.read(frame) || frame.empty()) {
+      releaseCamera();
+      exposure_initialized = false;
+      std::this_thread::sleep_for(kCameraReadRetryDelay);
+      continue;
+    }
+
+    ++iteration;
+    const ExposureStats stats = computeExposureStats(frame, std::nullopt, false);
+    if (!isExposureTargetReached(stats)) {
+      const ExposureAdjustment adjustment =
+        calculateExposureAdjustment(exposure, stats, iteration);
+      if (std::abs(adjustment.smoothed_exposure - exposure) > 1e-3 &&
+        !setCameraExposure(adjustment.smoothed_exposure))
+      {
+        RCLCPP_WARN_ONCE(get_logger(), "摄像头不支持通过 OpenCV 更新空闲自动曝光值");
+      }
+      exposure = adjustment.smoothed_exposure;
+    }
+
+    calibrated_exposure_ = exposure;
+    has_calibrated_exposure_ = true;
+    has_box_grid_calibrated_exposure_ = true;
+  }
+
+  return false;
 }
 
 void ArmNode::handleCommand()
@@ -637,7 +723,8 @@ void ArmNode::configureCameraAfterOpen()
   }
 }
 
-bool ArmNode::calibrateCameraExposure()
+bool ArmNode::calibrateCameraExposure(
+  const std::optional<cv::Rect> & priority_roi, const char * context)
 {
   if (!camera_.isOpened()) {
     return false;
@@ -657,13 +744,26 @@ bool ArmNode::calibrateCameraExposure()
   int iteration = 0;
   int stable_frames = 0;
   ExposureStats last_stats;
-  RCLCPP_INFO(
-    get_logger(),
-    "开始箱子矩阵识别前曝光校准: min=%.2f max=%.2f initial=%.2f target_brightness=[%.1f, %.1f] max_saturated=%.4f",
-    exposure_min_, exposure_max_, exposure, exposure_target_brightness_min_,
-    exposure_target_brightness_max_, exposure_max_saturated_ratio_);
+  if (priority_roi) {
+    RCLCPP_INFO(
+      get_logger(),
+      "开始%s曝光校准: min=%.2f max=%.2f initial=%.2f target_brightness=[%.1f, %.1f] max_saturated=%.4f priority_roi=[%d,%d,%d,%d] roi_weight=%.1f",
+      context, exposure_min_, exposure_max_, exposure, exposure_target_brightness_min_,
+      exposure_target_brightness_max_, exposure_max_saturated_ratio_,
+      priority_roi->x, priority_roi->y, priority_roi->width, priority_roi->height,
+      pnp_exposure_roi_weight_);
+  } else {
+    RCLCPP_INFO(
+      get_logger(),
+      "开始%s曝光校准: min=%.2f max=%.2f initial=%.2f target_brightness=[%.1f, %.1f] max_saturated=%.4f",
+      context, exposure_min_, exposure_max_, exposure, exposure_target_brightness_min_,
+      exposure_target_brightness_max_, exposure_max_saturated_ratio_);
+  }
 
-  while (rclcpp::ok()) {
+  while (
+    rclcpp::ok() && worker_running_.load() && recognition_keep_running_.load() &&
+    iteration < exposure_calibration_max_iterations_)
+  {
     ++iteration;
     if (!setCameraExposure(exposure)) {
       return false;
@@ -674,13 +774,8 @@ bool ArmNode::calibrateCameraExposure()
       return false;
     }
 
-    last_stats = computeExposureStats(frame);
-    const bool exposure_ok =
-      last_stats.saturated_ratio <= exposure_max_saturated_ratio_ &&
-      last_stats.mean_brightness >= exposure_target_brightness_min_ &&
-      last_stats.mean_brightness <= exposure_target_brightness_max_;
-
-    if (exposure_ok) {
+    last_stats = computeExposureStats(frame, priority_roi);
+    if (isExposureTargetReached(last_stats)) {
       RCLCPP_INFO(
         get_logger(),
         "曝光校准 %d: exposure=%.2f mean=%.1f saturated=%.4f target=ok",
@@ -693,52 +788,72 @@ bool ArmNode::calibrateCameraExposure()
     }
 
     stable_frames = 0;
-    const double target_brightness =
-      0.5 * (exposure_target_brightness_min_ + exposure_target_brightness_max_);
-    const double measured_brightness = std::max(last_stats.mean_brightness, 1.0);
-    const double exposure_error = std::log(target_brightness / measured_brightness);
-    double exposure_ratio = std::exp(exposure_controller_gain_ * exposure_error);
-    exposure_ratio = std::clamp(exposure_ratio, exposure_ratio_min_, exposure_ratio_max_);
-
-    double target_exposure = exposure * exposure_ratio;
-    const double hard_saturated_ratio = exposure_max_saturated_ratio_ * 1.5;
-    const bool has_hard_saturation = last_stats.saturated_ratio > hard_saturated_ratio;
-    const bool has_saturation_after_brightness_ok =
-      last_stats.saturated_ratio > exposure_max_saturated_ratio_ &&
-      last_stats.mean_brightness >= exposure_target_brightness_min_;
-    if (has_hard_saturation || has_saturation_after_brightness_ok) {
-      target_exposure = std::min(target_exposure, exposure * exposure_saturation_reduce_ratio_);
-    }
-
-    target_exposure = clampCameraExposure(target_exposure);
-    const double filter_alpha = std::max(
-      exposure_time_filter_min_alpha_,
-      exposure_time_filter_alpha_ *
-      std::pow(exposure_time_filter_decay_, static_cast<double>(iteration - 1)));
-    const double smoothed_exposure = clampCameraExposure(
-      exposure + filter_alpha * (target_exposure - exposure));
+    const ExposureAdjustment adjustment = calculateExposureAdjustment(
+      exposure, last_stats, iteration);
 
     RCLCPP_INFO(
       get_logger(),
       "曝光校准 %d: exposure=%.2f ratio=%.3f target_exposure=%.2f smoothed_exposure=%.2f alpha=%.3f target_mean=%.1f mean=%.1f saturated=%.4f",
-      iteration, exposure, exposure_ratio, target_exposure, smoothed_exposure, filter_alpha,
-      target_brightness, last_stats.mean_brightness, last_stats.saturated_ratio);
+      iteration, exposure, adjustment.exposure_ratio, adjustment.target_exposure,
+      adjustment.smoothed_exposure, adjustment.filter_alpha, adjustment.target_brightness,
+      last_stats.mean_brightness, last_stats.saturated_ratio);
 
-    exposure = smoothed_exposure;
+    exposure = adjustment.smoothed_exposure;
   }
 
   if (stable_frames < kExposureCalibrationStableFrames) {
+    RCLCPP_WARN(
+      get_logger(),
+      "%s曝光校准未在 %d 次迭代内稳定: last_exposure=%.2f mean=%.1f saturated=%.4f",
+      context, exposure_calibration_max_iterations_, exposure, last_stats.mean_brightness,
+      last_stats.saturated_ratio);
     return false;
   }
 
   calibrated_exposure_ = exposure;
   has_calibrated_exposure_ = true;
+  if (!priority_roi) {
+    has_box_grid_calibrated_exposure_ = true;
+  }
   setCameraExposure(calibrated_exposure_);
   RCLCPP_INFO(
     get_logger(),
-    "箱子矩阵识别前曝光校准完成: exposure=%.2f mean=%.1f saturated=%.4f",
-    calibrated_exposure_, last_stats.mean_brightness, last_stats.saturated_ratio);
+    "%s曝光校准完成: exposure=%.2f mean=%.1f saturated=%.4f",
+    context, calibrated_exposure_, last_stats.mean_brightness, last_stats.saturated_ratio);
   return true;
+}
+
+bool ArmNode::preparePnpExposureFromFirstDetection()
+{
+  while (worker_running_.load() && recognition_keep_running_.load()) {
+    cv::Mat frame;
+    if (!readCameraFrame(frame, "箱子位置首帧 YOLO 曝光测光")) {
+      return false;
+    }
+
+    const auto target = pnp_detector_->detectPrimaryTarget(frame);
+    if (!target) {
+      // 当前曝光下首帧未识别到箱子，继续取下一帧，直到得到可用于测光的 YOLO 框。
+      continue;
+    }
+
+    const cv::Rect image_bounds(0, 0, frame.cols, frame.rows);
+    const cv::Rect priority_roi = target->box & image_bounds;
+    if (priority_roi.empty()) {
+      continue;
+    }
+
+    RCLCPP_INFO(
+      get_logger(),
+      "PnP 首帧 YOLO 框用于高权重曝光测光: class=%d confidence=%.3f roi=[%d,%d,%d,%d]",
+      target->class_id, target->confidence, priority_roi.x, priority_roi.y, priority_roi.width,
+      priority_roi.height);
+
+    return calibrateCameraExposure(priority_roi, "箱子位置 PnP 首帧 YOLO ROI");
+  }
+
+  RCLCPP_INFO(get_logger(), "箱子位置识别已停止，放弃 PnP 首帧 YOLO ROI 曝光校准");
+  return false;
 }
 
 bool ArmNode::readExposureCalibrationFrame(cv::Mat & frame)
@@ -750,7 +865,30 @@ bool ArmNode::readExposureCalibrationFrame(cv::Mat & frame)
   return camera_.read(frame) && !frame.empty();
 }
 
-ArmNode::ExposureStats ArmNode::computeExposureStats(const cv::Mat & frame) const
+cv::Rect ArmNode::expandedExposureRoi(const cv::Rect & roi, const cv::Size & image_size) const
+{
+  const cv::Rect image_bounds(0, 0, image_size.width, image_size.height);
+  cv::Rect clipped_roi = roi & image_bounds;
+  if (clipped_roi.empty()) {
+    return image_bounds;
+  }
+
+  const int expand_x = static_cast<int>(
+    std::round(static_cast<double>(clipped_roi.width) * pnp_exposure_roi_expand_ratio_));
+  const int expand_y = static_cast<int>(
+    std::round(static_cast<double>(clipped_roi.height) * pnp_exposure_roi_expand_ratio_));
+
+  clipped_roi.x -= expand_x;
+  clipped_roi.y -= expand_y;
+  clipped_roi.width += 2 * expand_x;
+  clipped_roi.height += 2 * expand_y;
+  return clipped_roi & image_bounds;
+}
+
+ArmNode::ExposureStats ArmNode::computeExposureStats(
+  const cv::Mat & frame,
+  const std::optional<cv::Rect> & priority_roi,
+  const bool use_spatial_weights) const
 {
   ExposureStats stats;
   if (frame.empty()) {
@@ -764,12 +902,33 @@ ArmNode::ExposureStats ArmNode::computeExposureStats(const cv::Mat & frame) cons
     cv::cvtColor(frame, gray, cv::COLOR_BGR2GRAY);
   }
 
-  const int roi_width = std::max(1, static_cast<int>(gray.cols * kExposureMeteringRoiScale));
-  const int roi_height = std::max(1, static_cast<int>(gray.rows * kExposureMeteringRoiScale));
-  const int roi_x = std::max(0, (gray.cols - roi_width) / 2);
-  const int roi_y = std::max(0, (gray.rows - roi_height) / 2);
-  const cv::Rect roi(roi_x, roi_y, roi_width, roi_height);
-  const cv::Mat metering = gray(roi);
+  const cv::Rect image_bounds(0, 0, gray.cols, gray.rows);
+  std::optional<cv::Rect> clipped_priority_roi;
+  if (priority_roi) {
+    const cv::Rect clipped = *priority_roi & image_bounds;
+    if (!clipped.empty()) {
+      clipped_priority_roi = clipped;
+    }
+  }
+
+  cv::Rect metering_roi;
+  if (clipped_priority_roi) {
+    metering_roi = expandedExposureRoi(*clipped_priority_roi, gray.size());
+  } else if (!use_spatial_weights) {
+    metering_roi = image_bounds;
+  } else {
+    const int roi_width = std::max(1, static_cast<int>(gray.cols * kExposureMeteringRoiScale));
+    const int roi_height = std::max(1, static_cast<int>(gray.rows * kExposureMeteringRoiScale));
+    const int roi_x = std::max(0, (gray.cols - roi_width) / 2);
+    const int roi_y = std::max(0, (gray.rows - roi_height) / 2);
+    metering_roi = cv::Rect(roi_x, roi_y, roi_width, roi_height);
+  }
+  metering_roi &= image_bounds;
+  if (metering_roi.empty()) {
+    return stats;
+  }
+
+  const cv::Mat metering = gray(metering_roi);
 
   double weighted_brightness_sum = 0.0;
   double saturated_weight_sum = 0.0;
@@ -788,11 +947,18 @@ ArmNode::ExposureStats ArmNode::computeExposureStats(const cv::Mat & frame) cons
 
     const auto * row = metering.ptr<unsigned char>(y);
     for (int x = 0; x < metering.cols; ++x) {
-      const double normalized_dx = std::abs(static_cast<double>(x) - center_x) * inv_center_x;
-      const double normalized_dy = std::abs(static_cast<double>(y) - center_y) * inv_center_y;
-      const double center_factor = std::max(0.0, 1.0 - std::hypot(normalized_dx, normalized_dy));
-      const double weight =
-        1.0 + exposure_center_weight_ * center_factor + exposure_lower_weight_ * upper_factor;
+      double weight = 1.0;
+      if (clipped_priority_roi) {
+        const cv::Point image_point(metering_roi.x + x, metering_roi.y + y);
+        if (clipped_priority_roi->contains(image_point)) {
+          weight += pnp_exposure_roi_weight_;
+        }
+      } else if (use_spatial_weights) {
+        const double normalized_dx = std::abs(static_cast<double>(x) - center_x) * inv_center_x;
+        const double normalized_dy = std::abs(static_cast<double>(y) - center_y) * inv_center_y;
+        const double center_factor = std::max(0.0, 1.0 - std::hypot(normalized_dx, normalized_dy));
+        weight += exposure_center_weight_ * center_factor + exposure_lower_weight_ * upper_factor;
+      }
       const int brightness = row[x];
 
       weighted_brightness_sum += static_cast<double>(brightness) * weight;
@@ -810,6 +976,50 @@ ArmNode::ExposureStats ArmNode::computeExposureStats(const cv::Mat & frame) cons
   stats.mean_brightness = weighted_brightness_sum / weight_sum;
   stats.saturated_ratio = saturated_weight_sum / weight_sum;
   return stats;
+}
+
+bool ArmNode::isExposureTargetReached(const ExposureStats & stats) const
+{
+  return stats.saturated_ratio <= exposure_max_saturated_ratio_ &&
+         stats.mean_brightness >= exposure_target_brightness_min_ &&
+         stats.mean_brightness <= exposure_target_brightness_max_;
+}
+
+ArmNode::ExposureAdjustment ArmNode::calculateExposureAdjustment(
+  const double exposure,
+  const ExposureStats & stats,
+  const int iteration) const
+{
+  ExposureAdjustment adjustment;
+  adjustment.target_brightness =
+    0.5 * (exposure_target_brightness_min_ + exposure_target_brightness_max_);
+
+  const double measured_brightness = std::max(stats.mean_brightness, 1.0);
+  const double exposure_error = std::log(adjustment.target_brightness / measured_brightness);
+  adjustment.exposure_ratio = std::exp(exposure_controller_gain_ * exposure_error);
+  adjustment.exposure_ratio = std::clamp(
+    adjustment.exposure_ratio, exposure_ratio_min_, exposure_ratio_max_);
+
+  adjustment.target_exposure = exposure * adjustment.exposure_ratio;
+  const double hard_saturated_ratio = exposure_max_saturated_ratio_ * 1.5;
+  const bool has_hard_saturation = stats.saturated_ratio > hard_saturated_ratio;
+  const bool has_saturation_after_brightness_ok =
+    stats.saturated_ratio > exposure_max_saturated_ratio_ &&
+    stats.mean_brightness >= exposure_target_brightness_min_;
+  if (has_hard_saturation || has_saturation_after_brightness_ok) {
+    adjustment.target_exposure = std::min(
+      adjustment.target_exposure, exposure * exposure_saturation_reduce_ratio_);
+  }
+
+  adjustment.target_exposure = clampCameraExposure(adjustment.target_exposure);
+  const int safe_iteration = std::max(1, iteration);
+  adjustment.filter_alpha = std::max(
+    exposure_time_filter_min_alpha_,
+    exposure_time_filter_alpha_ *
+    std::pow(exposure_time_filter_decay_, static_cast<double>(safe_iteration - 1)));
+  adjustment.smoothed_exposure = clampCameraExposure(
+    exposure + adjustment.filter_alpha * (adjustment.target_exposure - exposure));
+  return adjustment;
 }
 
 bool ArmNode::setCameraExposure(double exposure)
@@ -873,7 +1083,7 @@ bool ArmNode::readCameraFrame(cv::Mat & frame, const char * task_name)
 
 void ArmNode::runBoxGrid()
 {
-  if (exposure_calibration_enabled_ && !has_calibrated_exposure_) {
+  if (exposure_calibration_enabled_ && !has_box_grid_calibrated_exposure_) {
     if (!openCamera() || !calibrateCameraExposure()) {
       RCLCPP_WARN(get_logger(), "箱子矩阵识别前曝光校准失败，后续识别将使用摄像头当前曝光设置");
     }
@@ -928,7 +1138,13 @@ void ArmNode::runPnp()
   RCLCPP_INFO(get_logger(), "开始识别箱子位置");
   resetPnpWindow();
 
-  // 进入 PnP 位姿估计前，先发布一次 YOLO 识别到的箱子索引。
+  if (exposure_calibration_enabled_ && !preparePnpExposureFromFirstDetection()) {
+    RCLCPP_WARN(get_logger(), "PnP 首帧 YOLO ROI 曝光校准失败，结束本次箱子位置识别");
+    cleanupRecognitionResources();
+    return;
+  }
+
+  // 曝光稳定后重新执行 YOLO，发布当前曝光下识别到的箱子索引。
   if (!publishPnpBoxIndex()) {
     cleanupRecognitionResources();
     return;

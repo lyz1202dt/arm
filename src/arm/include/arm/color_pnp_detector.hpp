@@ -1,7 +1,7 @@
 #ifndef ARM_COLOR_PNP_DETECTOR_HPP_
 #define ARM_COLOR_PNP_DETECTOR_HPP_
 
-// 声明基于图像边缘的色块正方形角点提取与 solvePnP 中心点估计接口。
+// 声明基于 HSV 掩码、直线补全和四边形筛选的色块 PnP 估计接口。
 
 #include <optional>
 #include <vector>
@@ -12,8 +12,7 @@
 namespace arm
 {
 
-// 通过参考项目的灰度增强、边缘检测和四边形筛选流程定位正方形四角，再用 solvePnP
-// 估计正方形中心的空间位置。
+// 通过 HSV 反码掩码和直线延长补全定位正方形四角，再用 solvePnP 估计正方形中心空间位置。
 class ColorPnpDetector
 {
 public:
@@ -36,8 +35,6 @@ private:
   cv::Mat dist_coeffs_;
   // 正方形四角在物体坐标系下的三维坐标（Z=0 平面）。
   std::vector<cv::Point3f> object_points_;
-  // 用于局部对比度增强的 CLAHE 算子。
-  cv::Ptr<cv::CLAHE> clahe_;
   // checkRect 中边缘膨胀所用的固定结构元素，构造时建好后每帧复用。
   cv::Mat dilate_kernel_;
 };

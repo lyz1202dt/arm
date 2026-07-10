@@ -21,6 +21,14 @@ struct PnpResult
   double z{};
 };
 
+// 表示一次 YOLO 推理中选出的主目标框，供 PnP 前曝光测光复用。
+struct PnpDetectionTarget
+{
+  int class_id{};
+  float confidence{};
+  cv::Rect box;
+};
+
 // 在目标检测框约束下搜索近似矩形目标，并通过 solvePnP 估计空间位置。
 class PnpDetector
 {
@@ -32,6 +40,9 @@ public:
 
   // 对单帧图像执行一次 YOLO 推理，返回面积优先、置信度次优的箱子类别索引。
   std::optional<int> detectBoxIndex(const cv::Mat & frame);
+
+  // 对单帧图像执行一次 YOLO 推理，返回面积优先、置信度次优的主目标框。
+  std::optional<PnpDetectionTarget> detectPrimaryTarget(const cv::Mat & frame);
 
 private:
   // 初始化相机内参、畸变参数和目标物的三维角点。
